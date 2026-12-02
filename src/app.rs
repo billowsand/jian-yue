@@ -7,6 +7,7 @@ use crate::{
     ui::{self as widgets, Icon, accent, line, muted, palette},
 };
 use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui_phosphor::regular as ph;
 use ofd_reader::{
     document::Document,
     printing,
@@ -144,6 +145,7 @@ pub fn launch(
             .with_title("简阅 · OFD / PDF 文档阅读器")
             .with_app_id("jian-yue")
             .with_drag_and_drop(true)
+            .with_decorations(!cfg!(windows))
             .with_icon(Arc::new(studio::window_icon())),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -236,6 +238,7 @@ impl ReaderApp {
                 .or_default()
                 .insert(0, "noto-cjk".into());
         }
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
 
         let theme_mode = theme
@@ -1537,26 +1540,271 @@ impl ReaderApp {
             }
         }
     }
-    fn toolbar(&mut self, ctx: &egui::Context) {
+    #[cfg(windows)]
+    fn toggle_maximized(&mut self, ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    #[cfg(windows)]
+    fn window_controls(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let ctx = ui.ctx().clone();
         let p = palette();
-        egui::TopBottomPanel::top("ribbon")
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let width = rect.width() / 3.;
+        for index in 0..3 {
+            let button = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + width * index as f32, rect.top()),
+                egui::vec2(width, rect.height()),
+            );
+            let response = ui.interact(
+                button,
+                egui::Id::new(("window-control", index)),
+                egui::Sense::click(),
+            );
+            let close = index == 2;
+            let hovered = response.hovered();
+            if hovered {
+                ui.painter().rect_filled(
+                    button,
+                    0.,
+                    if close {
+                        Color32::from_rgb(196, 43, 28)
+                    } else {
+                        p.hover
+                    },
+                );
+            }
+            let color = if close && hovered {
+                Color32::WHITE
+            } else {
+                p.ink
+            };
+            let center = button.center();
+            let stroke = Stroke::new(1.2, color);
+            match index {
+                0 => {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(center.x - 5., center.y),
+                            egui::pos2(center.x + 5., center.y),
+                        ],
+                        stroke,
+                    );
+                }
+                1 if maximized => {
+                    let back = egui::Rect::from_center_size(
+                        center + egui::vec2(1., -1.),
+                        egui::vec2(8., 8.),
+                    );
+                    let front = egui::Rect::from_center_size(
+                        center + egui::vec2(-1., 1.),
+                        egui::vec2(8., 8.),
+                    );
+                    let glyph_bg = if hovered { p.hover } else { p.panel };
+                    ui.painter().rect_filled(back, 0., glyph_bg);
+                    ui.painter()
+                        .rect_stroke(back, 0., stroke, egui::StrokeKind::Inside);
+                    ui.painter().rect_filled(front, 0., glyph_bg);
+                    ui.painter()
+                        .rect_stroke(front, 0., stroke, egui::StrokeKind::Inside);
+                }
+                1 => {
+                    ui.painter().rect_stroke(
+                        egui::Rect::from_center_size(center, egui::vec2(10., 10.)),
+                        0.,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                _ => {
+                    ui.painter().line_segment(
+                        [center + egui::vec2(-5., -5.), center + egui::vec2(5., 5.)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [center + egui::vec2(5., -5.), center + egui::vec2(-5., 5.)],
+                        stroke,
+                    );
+                }
+            }
+            if response.clicked() {
+                match index {
+                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    1 => self.toggle_maximized(&ctx),
+                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+            }
+            response.on_hover_text(match index {
+                0 => "最小化",
+                1 if maximized => "还原",
+                1 => "最大化",
+                _ => "关闭",
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    fn title_bar(&mut self, ctx: &egui::Context) {
+        let p = palette();
+        let title_height = 36.;
+        let controls_width = 138.;
+        let doc_name = self
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        egui::TopBottomPanel::top("titlebar")
+            .exact_height(title_height)
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
+                    .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let controls = egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - controls_width, rect.top()),
+                    rect.max,
+                );
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.top() + 4.),
+                    egui::pos2(controls.left(), rect.bottom()),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    egui::Id::new("titlebar-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    self.toggle_maximized(ctx);
+                }
+
+                let icon = self.title_icon(ctx);
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 10., rect.top() + 8.),
+                    Vec2::splat(20.),
+                );
+                ui.painter().image(
+                    icon.id(),
+                    icon_rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                let clipped = ui.painter().with_clip_rect(drag_rect);
+                let title_pos = egui::pos2(icon_rect.right() + 8., rect.center().y);
+                clipped.text(
+                    title_pos,
+                    egui::Align2::LEFT_CENTER,
+                    "简阅",
+                    egui::FontId::proportional(13.),
+                    p.ink,
+                );
+                if let Some(name) = doc_name {
+                    clipped.text(
+                        egui::pos2(title_pos.x + 34., rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("· {name}"),
+                        egui::FontId::proportional(12.),
+                        p.muted,
+                    );
+                }
+                self.window_controls(ui, controls);
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 0.5),
+                        egui::pos2(rect.right(), rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1., p.line),
+                );
+            });
+    }
+
+    #[cfg(windows)]
+    fn window_resize_handles(&mut self, ctx: &egui::Context) {
+        if self.fullscreen || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let rect = ctx.content_rect();
+        let edge = 4.;
+        let left = pos.x <= rect.left() + edge;
+        let right = pos.x >= rect.right() - edge;
+        let top = pos.y <= rect.top() + edge;
+        let bottom = pos.y >= rect.bottom() - edge;
+        let target = match (top, bottom, left, right) {
+            (true, _, true, _) => Some((
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            )),
+            (true, _, _, true) => Some((
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            )),
+            (_, true, true, _) => Some((
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            )),
+            (_, true, _, true) => Some((
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            )),
+            (true, _, _, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeNorth)),
+            (_, true, _, _) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeSouth)),
+            (_, _, true, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeWest)),
+            (_, _, _, true) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeEast)),
+            _ => None,
+        };
+        if let Some((direction, cursor)) = target {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        let p = palette();
+        #[cfg(windows)]
+        if !self.fullscreen {
+            self.title_bar(ctx);
+            self.window_resize_handles(ctx);
+        }
+
+        egui::TopBottomPanel::top("menu")
+            .exact_height(48.)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = widgets::ITEM_HEIGHT;
                 ui.horizontal(|ui| {
-                    self.icon_header(ui);
+                    if widgets::rail(ui, Icon::Open, "打开文档", false).clicked() {
+                        self.pick(ui.ctx())
+                    }
+                    if widgets::rail(ui, Icon::Print, "打印", false).clicked() && !self.busy {
+                        self.open_print()
+                    }
                     ui.menu_button("文件", |ui| {
-                        if ui.button("打开文档      Ctrl+O").clicked() {
+                        ui.spacing_mut().interact_size.y = widgets::ITEM_HEIGHT;
+                        if ui
+                            .button(format!("{}  打开文档      Ctrl+O", ph::FOLDER_OPEN))
+                            .clicked()
+                        {
                             ui.close();
                             self.pick(ui.ctx())
                         }
                         if ui
                             .add_enabled(
                                 self.doc.is_some(),
-                                egui::Button::new("幻灯片播放      F5"),
+                                egui::Button::new(format!("{}  幻灯片播放      F5", ph::PLAY)),
                             )
                             .clicked()
                         {
@@ -1566,7 +1814,10 @@ impl ReaderApp {
                         if ui
                             .add_enabled(
                                 self.doc.is_some() && !self.busy,
-                                egui::Button::new("打印           Ctrl+P"),
+                                egui::Button::new(format!(
+                                    "{}  打印           Ctrl+P",
+                                    ph::PRINTER
+                                )),
                             )
                             .clicked()
                         {
@@ -1574,43 +1825,36 @@ impl ReaderApp {
                             self.open_print()
                         }
                         if ui
-                            .add_enabled(self.doc.is_some(), egui::Button::new("导出当前页 PNG"))
+                            .add_enabled(
+                                self.doc.is_some(),
+                                egui::Button::new(format!("{}  导出当前页 PNG", ph::IMAGE)),
+                            )
                             .clicked()
                         {
                             ui.close();
                             self.export_png()
                         }
                         if ui
-                            .add_enabled(self.doc.is_some(), egui::Button::new("导出全文文字"))
+                            .add_enabled(
+                                self.doc.is_some(),
+                                egui::Button::new(format!("{}  导出全文文字", ph::FILE_TEXT)),
+                            )
                             .clicked()
                         {
                             ui.close();
                             self.export_text()
                         }
                         if ui
-                            .add_enabled(self.doc.is_some(), egui::Button::new("导出检查报告"))
+                            .add_enabled(
+                                self.doc.is_some(),
+                                egui::Button::new(format!("{}  导出检查报告", ph::CLIPBOARD_TEXT)),
+                            )
                             .clicked()
                         {
                             ui.close();
                             self.export_report()
                         }
                     });
-                    if widgets::rail(ui, Icon::Open, "打开文档", false).clicked() {
-                        self.pick(ui.ctx())
-                    }
-                    if widgets::rail(ui, Icon::Print, "打印", false).clicked() && !self.busy {
-                        self.open_print()
-                    }
-                    ui.separator();
-                    let name = self
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or("OFD / PDF 文档阅读器".into());
-                    ui.add(
-                        egui::Label::new(RichText::new(name).size(13.).color(muted())).truncate(),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::rail(
                             ui,
@@ -1622,8 +1866,7 @@ impl ReaderApp {
                         {
                             self.change_tab(Tab::Info)
                         }
-                        if ui
-                            .add(egui::Button::new("查找文字   Ctrl+F").frame(false))
+                        if widgets::rail(ui, Icon::Search, "查找文字 (Ctrl+F)", self.search_open)
                             .clicked()
                         {
                             self.search()
@@ -1643,7 +1886,26 @@ impl ReaderApp {
                         }
                     });
                 });
-                ui.separator();
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 0.5),
+                        egui::pos2(rect.right(), rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1., p.line),
+                );
+            });
+
+        egui::TopBottomPanel::top("submenu")
+            .min_height(widgets::SUBMENU_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = widgets::ITEM_HEIGHT;
+                ui.spacing_mut().item_spacing.x = 6.;
                 if self.studio.tab != WorkTab::Read {
                     self.studio_toolbar(ui, ctx);
                     return;
@@ -1654,38 +1916,35 @@ impl ReaderApp {
                     .show(ui, |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             ui.horizontal(|ui| {
-                                if widgets::tool(ui, Icon::Minus, "缩小", false, enabled).clicked()
+                                if widgets::icon_button(ui, ph::MINUS, "缩小", false, enabled)
+                                    .clicked()
                                 {
                                     self.fit = Fit::Manual;
                                     self.zoom = (self.zoom / 1.2).max(0.1)
                                 }
-                                ui.vertical(|ui| {
-                                    ui.add_space(7.);
-                                    let mut percent = (self.zoom * 100.).round();
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut percent)
-                                                .range(10..=400)
-                                                .suffix("%")
-                                                .speed(1.),
-                                        )
-                                        .changed()
-                                    {
-                                        self.fit = Fit::Manual;
-                                        self.zoom = percent / 100.;
-                                    }
-                                    ui.add_space(6.);
-                                    ui.label(RichText::new("显示比例").size(12.));
-                                });
-                                if widgets::tool(ui, Icon::Plus, "放大", false, enabled).clicked()
+                                let mut percent = (self.zoom * 100.).round();
+                                let zoom = ui.add_sized(
+                                    Vec2::new(72., widgets::ITEM_HEIGHT),
+                                    egui::DragValue::new(&mut percent)
+                                        .range(10..=400)
+                                        .suffix("%")
+                                        .speed(1.),
+                                );
+                                if zoom.changed() {
+                                    self.fit = Fit::Manual;
+                                    self.zoom = percent / 100.;
+                                }
+                                zoom.on_hover_text("显示比例");
+                                if widgets::icon_button(ui, ph::PLUS, "放大", false, enabled)
+                                    .clicked()
                                 {
                                     self.fit = Fit::Manual;
                                     self.zoom = (self.zoom * 1.2).min(4.)
                                 }
                                 widgets::divider(ui);
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Actual,
+                                    ph::ARROWS_OUT_SIMPLE,
                                     "实际大小",
                                     self.fit == Fit::Manual && (self.zoom - 1.).abs() < 0.005,
                                     enabled,
@@ -1695,9 +1954,9 @@ impl ReaderApp {
                                     self.fit = Fit::Manual;
                                     self.zoom = 1.
                                 }
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Width,
+                                    ph::ARROWS_HORIZONTAL,
                                     "适合宽度",
                                     self.fit == Fit::Width,
                                     enabled,
@@ -1706,9 +1965,9 @@ impl ReaderApp {
                                 {
                                     self.fit = Fit::Width
                                 }
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Fit,
+                                    ph::FRAME_CORNERS,
                                     "适合页面",
                                     self.fit == Fit::Page,
                                     enabled,
@@ -1717,9 +1976,9 @@ impl ReaderApp {
                                 {
                                     self.fit = Fit::Page
                                 }
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Fit,
+                                    ph::ARROWS_VERTICAL,
                                     "适合高度",
                                     self.fit == Fit::Height,
                                     enabled,
@@ -1729,57 +1988,92 @@ impl ReaderApp {
                                     self.fit = Fit::Height
                                 }
                                 widgets::divider(ui);
-                                if widgets::tool(ui, Icon::Rotate, "顺时针", false, enabled)
-                                    .clicked()
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::ARROW_CLOCKWISE,
+                                    "顺时针旋转",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                 {
                                     self.rotation = (self.rotation + 90) % 360;
                                     self.scroll_target = Some(self.page)
                                 }
-                                if widgets::tool(ui, Icon::Rotate, "逆时针", false, enabled)
-                                    .clicked()
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::ARROW_COUNTER_CLOCKWISE,
+                                    "逆时针旋转",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                 {
                                     self.rotation = (self.rotation + 270) % 360;
                                     self.scroll_target = Some(self.page)
                                 }
                                 widgets::divider(ui);
-                                if widgets::tool(ui, Icon::First, "首页", false, enabled).clicked()
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::CARET_DOUBLE_LEFT,
+                                    "首页",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                 {
                                     self.goto(0)
                                 }
-                                if widgets::tool(ui, Icon::Prev, "上一页", false, enabled).clicked()
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::CARET_LEFT,
+                                    "上一页",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                 {
                                     self.goto(self.page.saturating_sub(1))
                                 }
-                                ui.vertical(|ui| {
-                                    ui.add_space(7.);
-                                    let count =
-                                        self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(1);
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.page_input)
-                                                .range(1..=count)
-                                                .speed(0.1),
-                                        )
-                                        .changed()
-                                    {
-                                        self.goto(self.page_input - 1)
-                                    }
-                                    ui.add_space(6.);
-                                    ui.label(RichText::new(format!("共 {count} 页")).size(12.));
-                                });
-                                if widgets::tool(ui, Icon::Next, "下一页", false, enabled).clicked()
+                                let count = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(1);
+                                let page_input = ui.add_sized(
+                                    Vec2::new(54., widgets::ITEM_HEIGHT),
+                                    egui::DragValue::new(&mut self.page_input)
+                                        .range(1..=count)
+                                        .speed(0.1),
+                                );
+                                if page_input.changed() {
+                                    self.goto(self.page_input - 1)
+                                }
+                                page_input.on_hover_text("当前页码");
+                                ui.label(RichText::new(format!("/ {count} 页")).size(12.));
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::CARET_RIGHT,
+                                    "下一页",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                 {
                                     self.goto(self.page + 1)
                                 }
-                                if widgets::tool(ui, Icon::Last, "尾页", false, enabled).clicked()
+                                if widgets::icon_button(
+                                    ui,
+                                    ph::CARET_DOUBLE_RIGHT,
+                                    "尾页",
+                                    false,
+                                    enabled,
+                                )
+                                .clicked()
                                     && let Some(doc) = &self.doc
                                 {
                                     self.goto(doc.pages.len() - 1)
                                 }
                                 widgets::divider(ui);
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Continuous,
+                                    ph::ROWS,
                                     "连续阅读",
                                     self.continuous,
                                     enabled,
@@ -1789,10 +2083,10 @@ impl ReaderApp {
                                     self.continuous = true;
                                     self.scroll_target = Some(self.page)
                                 }
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Single,
-                                    "单页",
+                                    ph::RECTANGLE,
+                                    "单页阅读",
                                     !self.continuous,
                                     enabled,
                                 )
@@ -1801,13 +2095,14 @@ impl ReaderApp {
                                     self.continuous = false;
                                     self.scroll_target = Some(self.page)
                                 }
-                                if widgets::tool(ui, Icon::Play, "播放", false, enabled).clicked()
+                                if widgets::icon_button(ui, ph::PLAY, "幻灯片播放", false, enabled)
+                                    .clicked()
                                 {
                                     self.start_presentation(ui.ctx());
                                 }
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Fullscreen,
+                                    ph::CORNERS_OUT,
                                     "全屏",
                                     self.fullscreen,
                                     enabled,
@@ -1820,22 +2115,10 @@ impl ReaderApp {
                                     ));
                                 }
                                 widgets::divider(ui);
-                                if widgets::tool(
+                                if widgets::icon_button(
                                     ui,
-                                    Icon::Print,
-                                    "打印",
-                                    false,
-                                    enabled && !self.busy,
-                                )
-                                .clicked()
-                                    && !self.busy
-                                {
-                                    self.open_print()
-                                }
-                                if widgets::tool(
-                                    ui,
-                                    Icon::Save,
-                                    "导出图片",
+                                    ph::EXPORT,
+                                    "导出当前页 PNG",
                                     false,
                                     enabled && !self.busy,
                                 )
@@ -1843,17 +2126,6 @@ impl ReaderApp {
                                     && !self.busy
                                 {
                                     self.export_png()
-                                }
-                                if widgets::tool(
-                                    ui,
-                                    Icon::Search,
-                                    "查找",
-                                    self.search_open,
-                                    enabled,
-                                )
-                                .clicked()
-                                {
-                                    self.search()
                                 }
                             });
                         });

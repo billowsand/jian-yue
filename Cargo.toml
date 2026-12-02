@@ -10,7 +10,7 @@ homepage = "https://github.com/lapin2024/jian-yue"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd"]
+desktop = ["dep:eframe", "dep:rfd", "dep:egui-phosphor"]
 
 [dependencies]
 anyhow = "1.0"
@@ -24,6 +24,8 @@ svgtypes = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# 0.11 与 egui 0.33 对应；升级 egui 时同步检查图标字体版本。
+egui-phosphor = { version = "=0.11.0", optional = true }
 # xdg-portal 的 tokio 后端要求调用方已有 Tokio reactor；egui 主线程没有，
 # 同步 pick_file() 会以 “there is no reactor running” 崩溃。使用 rfd 默认的
 # async-std 后端，文件对话框可直接在桌面主线程打开（Omarchy/Wayland 已验证）。

@@ -110,6 +110,8 @@ target\release\jian-yue.exe samples\demo.ofd --screenshot dark.png --theme dark
 
 深色主题只改变程序界面（工具栏、侧栏、状态栏、对话框等），文档页面仍保持纸张白色，避免改变文档内容的外观。
 
+子菜单按钮使用 Phosphor Icons（MIT，经 `egui-phosphor` 嵌入 egui 字体），图标按钮为 38px 统一高度，动作名称放在 tooltip 中；图标库固定在 `0.11.0` 以匹配 egui 0.33。
+
 ## 维护检查
 
 ```sh

@@ -1,7 +1,8 @@
 use super::settings::{self, ThemeMode};
 use super::*;
-use crate::ui::{accent, muted, palette};
+use crate::ui::{ITEM_HEIGHT, accent, icon_button, palette};
 use anyhow::{Context, Result, ensure};
+use egui_phosphor::regular as ph;
 use ofd_reader::{
     conversion::{self, Format},
     editing::{self, Editor, Mark, Point, Project},
@@ -268,28 +269,24 @@ pub(super) fn window_icon() -> egui::IconData {
         rgba: im.into_raw(),
     }
 }
-fn button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
-    let p = palette();
-    ui.add(
-        egui::Button::new(label)
-            .fill(if selected { p.selected } else { p.control })
-            .min_size(Vec2::new(70., 34.)),
-    )
-    .clicked()
+fn button(ui: &mut egui::Ui, glyph: &str, tooltip: &str, selected: bool) -> bool {
+    icon_button(ui, glyph, tooltip, selected, true).clicked()
 }
 impl ReaderApp {
-    pub(super) fn icon_header(&mut self, ui: &mut egui::Ui) {
-        let t = self.studio.icon.get_or_insert_with(|| {
-            let im = image::load_from_memory(include_bytes!("../assets/icons/icon-48.png"))
-                .unwrap()
-                .to_rgba8();
-            ui.ctx().load_texture(
-                "application-icon",
-                egui::ColorImage::from_rgba_unmultiplied([48, 48], im.as_raw()),
-                TextureOptions::LINEAR,
-            )
-        });
-        ui.add(egui::Image::from_texture(&*t).fit_to_exact_size(Vec2::splat(28.)));
+    pub(super) fn title_icon(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.studio
+            .icon
+            .get_or_insert_with(|| {
+                let im = image::load_from_memory(include_bytes!("../assets/icons/icon-48.png"))
+                    .unwrap()
+                    .to_rgba8();
+                ctx.load_texture(
+                    "application-icon",
+                    egui::ColorImage::from_rgba_unmultiplied([48, 48], im.as_raw()),
+                    TextureOptions::LINEAR,
+                )
+            })
+            .clone()
     }
     pub(super) fn dispatch(&mut self, job: Job, message: &str) {
         if self.busy {
@@ -463,90 +460,86 @@ impl ReaderApp {
     }
     pub(super) fn studio_toolbar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let tab = self.studio.tab;
+        ui.spacing_mut().interact_size.y = ITEM_HEIGHT;
         egui::ScrollArea::horizontal()
             .id_salt("studio-tools")
             .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = ITEM_HEIGHT;
                 ui.horizontal(|ui| match tab {
                     WorkTab::Annotate | WorkTab::Edit => {
-                        for (tool, label) in [
-                            (Tool::Select, "选择 / 移动"),
-                            (Tool::Text, "添加文字"),
-                            (Tool::Highlight, "高亮"),
-                            (Tool::Rectangle, "矩形"),
-                            (Tool::Ink, "手绘"),
+                        for (tool, glyph, label) in [
+                            (Tool::Select, ph::CURSOR, "选择 / 移动"),
+                            (Tool::Text, ph::TEXT_T, "添加文字"),
+                            (Tool::Highlight, ph::HIGHLIGHTER, "高亮"),
+                            (Tool::Rectangle, ph::RECTANGLE, "矩形"),
+                            (Tool::Ink, ph::PENCIL_SIMPLE, "手绘"),
                         ] {
-                            if button(ui, label, self.studio.tool == tool) {
+                            if button(ui, glyph, label, self.studio.tool == tool) {
                                 self.tool(tool)
                             }
                         }
-                        if button(ui, "标注列表", self.studio.list_open) {
+                        if button(ui, ph::LIST_DASHES, "标注列表", self.studio.list_open) {
                             self.studio.list_open = !self.studio.list_open
                         }
                         widgets::divider(ui);
-                        if ui
-                            .add_enabled(
-                                self.studio.editor.as_ref().is_some_and(Editor::can_undo),
-                                egui::Button::new("撤销"),
-                            )
-                            .clicked()
+                        let can_undo = self.studio.editor.as_ref().is_some_and(Editor::can_undo);
+                        if icon_button(ui, ph::ARROW_U_UP_LEFT, "撤销", false, can_undo).clicked()
                         {
                             self.studio.editor.as_mut().unwrap().undo();
                             self.rebuild_work();
                         }
-                        if ui
-                            .add_enabled(
-                                self.studio.editor.as_ref().is_some_and(Editor::can_redo),
-                                egui::Button::new("重做"),
-                            )
-                            .clicked()
+                        let can_redo = self.studio.editor.as_ref().is_some_and(Editor::can_redo);
+                        if icon_button(ui, ph::ARROW_U_UP_RIGHT, "重做", false, can_redo).clicked()
                         {
                             self.studio.editor.as_mut().unwrap().redo();
                             self.rebuild_work();
                         }
                         if tab == WorkTab::Edit {
-                            if button(ui, "页面调整", false) {
+                            if button(ui, ph::SLIDERS, "页面调整", false) {
                                 self.studio.list_open = true
                             }
-                            if button(ui, "保存文档副本", false) {
+                            if button(ui, ph::FILE_PLUS, "保存文档副本", false) {
                                 self.studio.convert_open = true
                             }
                         }
-                        if button(ui, "保存编辑项目", false) {
+                        if button(ui, ph::FLOPPY_DISK, "保存编辑项目", false) {
                             self.save_project()
                         }
-                        if button(ui, "载入项目", false) {
+                        if button(ui, ph::FOLDER_OPEN, "载入编辑项目", false) {
                             self.load_project()
                         }
                     }
                     WorkTab::Convert => {
-                        for (format, label) in [
-                            (Format::Pdf, "转换 / 保存 PDF"),
-                            (Format::Ofd, "转换 / 保存 OFD"),
-                            (Format::PngZip, "页面转 PNG"),
+                        for (format, glyph, label) in [
+                            (Format::Pdf, ph::FILE_PDF, "转换 / 保存 PDF（仅页面外观）"),
+                            (Format::Ofd, ph::FILE_DOC, "转换 / 保存 OFD（仅页面外观）"),
+                            (Format::PngZip, ph::IMAGE, "页面导出 PNG 压缩包"),
                         ] {
-                            if button(ui, label, false) {
+                            if button(ui, glyph, label, false) {
                                 self.studio.format = format;
                                 self.studio.convert_open = true
                             }
                         }
-                        ui.label(
-                            RichText::new("页面外观转换；文本、附件、签名结构不保留")
-                                .color(muted()),
-                        );
                     }
                     WorkTab::Sign => {
-                        if button(ui, "导入印章图片", self.studio.tool == Tool::Stamp) {
+                        if button(
+                            ui,
+                            ph::STAMP,
+                            "导入印章图片",
+                            self.studio.tool == Tool::Stamp,
+                        ) {
                             self.pick_stamp()
                         }
-                        if button(ui, "PDF 证书签名", false) {
+                        widgets::divider(ui);
+                        if button(ui, ph::CERTIFICATE, "PDF 证书签名", false) {
                             self.studio.native = true;
                             self.studio.sign_open = true
                         }
-                        if button(ui, "文件分离签名 .p7s", false) {
+                        if button(ui, ph::SIGNATURE, "文件分离签名 .p7s", false) {
                             self.studio.native = false;
                             self.studio.sign_open = true
                         }
-                        if button(ui, "验证 PDF 签名", false)
+                        if button(ui, ph::SEAL_CHECK, "验证 PDF 签名", false)
                             && let Some(source) = self.path.clone()
                         {
                             self.dispatch(
@@ -557,7 +550,7 @@ impl ReaderApp {
                                 "正在验证 PDF 签名…",
                             )
                         }
-                        if button(ui, "验证 .p7s", false)
+                        if button(ui, ph::CHECK_CIRCLE, "验证 .p7s", false)
                             && let Some(signature) = rfd::FileDialog::new()
                                 .add_filter("CMS 分离签名", &["p7s"])
                                 .pick_file()
@@ -573,7 +566,6 @@ impl ReaderApp {
                         }
                     }
                     WorkTab::Settings => {
-                        ui.label(RichText::new("外观").color(muted()));
                         let system = ui.ctx().system_theme();
                         let system_label = match system {
                             Some(egui::Theme::Dark) => "深色",
@@ -581,15 +573,20 @@ impl ReaderApp {
                             None => "未知",
                         };
                         let mut theme_changed = false;
-                        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-                            let mut response =
-                                ui.selectable_label(self.theme_mode == mode, mode.label());
-                            if mode == ThemeMode::System {
-                                response = response.on_hover_text(format!(
-                                    "跟随 Windows 明暗设置（当前：{system_label}）"
-                                ));
-                            }
-                            if response.clicked() && self.theme_mode != mode {
+                        for (mode, glyph) in [
+                            (ThemeMode::System, ph::DESKTOP),
+                            (ThemeMode::Light, ph::SUN),
+                            (ThemeMode::Dark, ph::MOON),
+                        ] {
+                            let selected = self.theme_mode == mode;
+                            let tooltip = if mode == ThemeMode::System {
+                                format!("{}（当前：{system_label}）", mode.label())
+                            } else {
+                                mode.label().to_string()
+                            };
+                            if icon_button(ui, glyph, &tooltip, selected, true).clicked()
+                                && !selected
+                            {
                                 self.theme_mode = mode;
                                 theme_changed = true;
                             }
@@ -601,16 +598,34 @@ impl ReaderApp {
                             ui.ctx().request_repaint();
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.studio.default_ofd, ".ofd");
-                        ui.checkbox(&mut self.studio.default_pdf, ".pdf");
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new("设置默认打开程序")
-                                    .min_size(Vec2::new(150., 36.)),
-                            )
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            ph::FILE_TEXT,
+                            "注册 .ofd 默认打开程序",
+                            self.studio.default_ofd,
+                            true,
+                        )
+                        .clicked()
                         {
+                            self.studio.default_ofd = !self.studio.default_ofd;
+                        }
+                        if icon_button(
+                            ui,
+                            ph::FILE_PDF,
+                            "注册 .pdf 默认打开程序",
+                            self.studio.default_pdf,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.studio.default_pdf = !self.studio.default_pdf;
+                        }
+                        let tip = if cfg!(windows) {
+                            "设置默认打开程序（Windows 将打开系统设置，由您确认）"
+                        } else {
+                            "设置当前用户的默认打开程序"
+                        };
+                        if icon_button(ui, ph::GEAR, tip, false, !self.busy).clicked() {
                             self.dispatch(
                                 Job::Defaults {
                                     ofd: self.studio.default_ofd,
@@ -619,14 +634,6 @@ impl ReaderApp {
                                 "正在注册默认应用…",
                             );
                         }
-                        ui.label(
-                            RichText::new(if cfg!(windows) {
-                                "Windows 将打开系统设置，由您确认默认应用。"
-                            } else {
-                                "设置当前用户的文件关联，程序应保留在稳定路径。"
-                            })
-                            .color(muted()),
-                        );
                     }
                     _ => (),
                 });
