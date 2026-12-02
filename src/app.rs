@@ -1,8 +1,10 @@
+#[path = "settings.rs"]
+mod settings;
 #[path = "studio.rs"]
 mod studio;
 use crate::{
     present::{self, Presentation, SlideKey},
-    ui::{self as widgets, BLUE, INK, Icon, LINE, MUTED},
+    ui::{self as widgets, Icon, accent, line, muted, palette},
 };
 use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use ofd_reader::{
@@ -133,6 +135,7 @@ pub fn launch(
     project_path: Option<PathBuf>,
     initial_tab: String,
     present: bool,
+    theme: Option<String>,
 ) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -158,6 +161,7 @@ pub fn launch(
                 project_path,
                 initial_tab,
                 present,
+                theme.clone(),
             )))
         }),
     )
@@ -200,6 +204,9 @@ struct ReaderApp {
     screenshot_requested: bool,
     ready_frames: usize,
     studio: Studio,
+    theme_mode: settings::ThemeMode,
+    active_theme: egui::Theme,
+    applied_theme_mode: Option<settings::ThemeMode>,
     last_scroll: f64,
     live_page: Arc<std::sync::atomic::AtomicUsize>,
     live_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -215,6 +222,7 @@ impl ReaderApp {
         project_path: Option<PathBuf>,
         initial_tab: String,
         present: bool,
+        theme: Option<String>,
     ) -> Self {
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
@@ -229,26 +237,15 @@ impl ReaderApp {
                 .insert(0, "noto-cjk".into());
         }
         cc.egui_ctx.set_fonts(fonts);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::light();
-        style.visuals.panel_fill = Color32::from_rgb(248, 250, 252);
-        style.visuals.override_text_color = Some(INK);
-        style.visuals.selection.bg_fill = Color32::from_rgb(223, 239, 251);
-        style.visuals.selection.stroke = Stroke::new(1., BLUE);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(244, 247, 250);
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(244, 247, 250);
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1., LINE);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(230, 242, 252);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(220, 238, 252);
-        style.spacing.item_spacing = Vec2::new(8., 7.);
-        style.spacing.button_padding = Vec2::new(11., 6.);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.));
-        cc.egui_ctx.set_style(style);
+
+        let theme_mode = theme
+            .as_deref()
+            .and_then(settings::ThemeMode::parse)
+            .unwrap_or_else(settings::load);
+        cc.egui_ctx.set_theme(theme_mode.preference());
+        widgets::install_styles(&cc.egui_ctx);
+        let active_theme = cc.egui_ctx.theme();
+        widgets::set_palette(widgets::Palette::for_theme(active_theme));
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
         let live_page = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -412,6 +409,9 @@ impl ReaderApp {
             screenshot_requested: false,
             ready_frames: 0,
             studio: Studio::default(),
+            theme_mode,
+            active_theme,
+            applied_theme_mode: None,
             last_scroll: 0.,
             live_page,
             live_generation,
@@ -429,6 +429,23 @@ impl ReaderApp {
             zoom: (self.zoom * self.dpi * 1000.).round() as u32,
             rotation: self.rotation,
             generation: self.generation,
+        }
+    }
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        if self.applied_theme_mode != Some(self.theme_mode) {
+            ctx.set_theme(self.theme_mode.preference());
+            // 同时切换 Windows 标题栏；跟随系统时交还给 winit 的默认行为。
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme_mode {
+                settings::ThemeMode::System => egui::SystemTheme::SystemDefault,
+                settings::ThemeMode::Light => egui::SystemTheme::Light,
+                settings::ThemeMode::Dark => egui::SystemTheme::Dark,
+            }));
+            self.applied_theme_mode = Some(self.theme_mode);
+        }
+        let theme = ctx.theme();
+        if theme != self.active_theme {
+            self.active_theme = theme;
+            widgets::set_palette(widgets::Palette::for_theme(theme));
         }
     }
     fn load(&mut self, path: PathBuf, index: usize) {
@@ -1142,6 +1159,7 @@ impl ReaderApp {
         }
     }
     fn print_window(&mut self, ctx: &egui::Context) {
+        let p = palette();
         if !self.print_dialog.open {
             return;
         }
@@ -1153,8 +1171,8 @@ impl ReaderApp {
             ui.label(RichText::new(format!("{} · {} 页",self.path.as_ref().unwrap().file_name().unwrap_or_default().to_string_lossy(),doc.pages.len())).strong());ui.add_space(8.);
             egui::Grid::new("print-options").spacing([16.,14.]).show(ui,|ui|{ui.label("页面范围");ui.add(egui::TextEdit::singleline(&mut self.print_dialog.range).hint_text("留空打印全部，例如 1-3,5").desired_width(260.));ui.end_row();ui.label("份数");ui.add(egui::DragValue::new(&mut self.print_dialog.copies).range(1..=99));ui.end_row();ui.label("打印质量");egui::ComboBox::from_id_salt("print-dpi").selected_text(format!("{} DPI",self.print_dialog.dpi)).show_ui(ui,|ui|{for dpi in [96,150,300]{ui.selectable_value(&mut self.print_dialog.dpi,dpi,format!("{dpi} DPI"));}});ui.end_row();
             if cfg!(target_os="linux"){ui.label("打印机");egui::ComboBox::from_id_salt("printer").selected_text(if self.print_dialog.printer.is_empty(){"系统默认"}else{&self.print_dialog.printer}).show_ui(ui,|ui|{ui.selectable_value(&mut self.print_dialog.printer,String::new(),"系统默认");for printer in &self.print_dialog.printers{ui.selectable_value(&mut self.print_dialog.printer,printer.clone(),printer);}});ui.end_row();}});
-            ui.add_space(12.);ui.label(RichText::new(if cfg!(windows){"下一步打开 Windows 系统打印窗口，选择打印机和纸张。"}else{"确认后提交到 CUPS 打印队列。"}).color(MUTED));ui.small("按页面渲染结果打印，自动适合可打印区域；大页面会降低分辨率。存在渲染错误的页面将阻止打印。");if !self.print_dialog.hint.is_empty(){ui.colored_label(Color32::from_rgb(174,105,34),&self.print_dialog.hint);}ui.separator();ui.horizontal(|ui|{if ui.add_enabled(!self.busy,egui::Button::new("保存打印 PDF")).clicked(){save=true}
-            if ui.add_enabled(!self.busy,egui::Button::new(if cfg!(windows){"下一步：系统打印"}else{"确认打印"}).fill(Color32::from_rgb(223,239,251))).clicked(){submit=true}});
+            ui.add_space(12.);ui.label(RichText::new(if cfg!(windows){"下一步打开 Windows 系统打印窗口，选择打印机和纸张。"}else{"确认后提交到 CUPS 打印队列。"}).color(muted()));ui.small("按页面渲染结果打印，自动适合可打印区域；大页面会降低分辨率。存在渲染错误的页面将阻止打印。");if !self.print_dialog.hint.is_empty(){ui.colored_label(p.warning,&self.print_dialog.hint);}ui.separator();ui.horizontal(|ui|{if ui.add_enabled(!self.busy,egui::Button::new("保存打印 PDF")).clicked(){save=true}
+            if ui.add_enabled(!self.busy,egui::Button::new(if cfg!(windows){"下一步：系统打印"}else{"确认打印"}).fill(p.selected)).clicked(){submit=true}});
         });
         self.print_dialog.open = open;
         if submit || save {
@@ -1192,6 +1210,7 @@ impl ReaderApp {
         }
     }
     fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = palette();
         let title = if self.search_open {
             "查找文字"
         } else {
@@ -1230,7 +1249,7 @@ impl ReaderApp {
             if self.query.trim().is_empty() {
                 ui.add_space(8.);
                 ui.label(
-                    RichText::new("支持文档文字层搜索，扫描件需要包含 OCR 文字。").color(MUTED),
+                    RichText::new("支持文档文字层搜索，扫描件需要包含 OCR 文字。").color(muted()),
                 );
                 return;
             }
@@ -1241,13 +1260,13 @@ impl ReaderApp {
                 .enumerate()
                 .filter(|(_, p)| p.text.to_lowercase().contains(&q))
                 .collect();
-            ui.label(RichText::new(format!("在 {} 页找到结果", hits.len())).color(MUTED));
+            ui.label(RichText::new(format!("在 {} 页找到结果", hits.len())).color(muted()));
             egui::ScrollArea::vertical()
                 .id_salt("search-results")
                 .show(ui, |ui| {
                     for (i, p) in hits {
                         egui::Frame::new()
-                            .fill(Color32::WHITE)
+                            .fill(colors.card)
                             .corner_radius(5)
                             .inner_margin(10.)
                             .show(ui, |ui| {
@@ -1279,7 +1298,7 @@ impl ReaderApp {
                                             .replace('\n', " "),
                                     )
                                     .size(12.)
-                                    .color(MUTED),
+                                    .color(muted()),
                                 );
                             });
                         ui.add_space(7.);
@@ -1297,7 +1316,7 @@ impl ReaderApp {
                                 let selected = i == self.page;
                                 let frame = egui::Frame::new()
                                     .fill(if selected {
-                                        Color32::from_rgb(232, 244, 253)
+                                        colors.selected
                                     } else {
                                         Color32::TRANSPARENT
                                     })
@@ -1323,7 +1342,7 @@ impl ReaderApp {
                                             ui.painter().rect_stroke(
                                                 rect,
                                                 1.,
-                                                Stroke::new(1., LINE),
+                                                Stroke::new(1., line()),
                                                 egui::StrokeKind::Inside,
                                             );
                                             ui.painter().text(
@@ -1331,7 +1350,7 @@ impl ReaderApp {
                                                 egui::Align2::CENTER_CENTER,
                                                 (i + 1).to_string(),
                                                 egui::FontId::proportional(22.),
-                                                MUTED,
+                                                muted(),
                                             );
                                             if response.clicked() {
                                                 self.goto(i)
@@ -1373,7 +1392,7 @@ impl ReaderApp {
             Tab::Outline => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if doc.outlines.is_empty() {
-                        ui.label(RichText::new("此文档没有大纲").color(MUTED));
+                        ui.label(RichText::new("此文档没有大纲").color(muted()));
                     }
                     for outline in &doc.outlines {
                         ui.horizontal(|ui| {
@@ -1400,7 +1419,7 @@ impl ReaderApp {
                             } else {
                                 "此文档没有附件"
                             })
-                            .color(MUTED),
+                            .color(muted()),
                         );
                     }
                     for attachment in &doc.attachments {
@@ -1451,26 +1470,26 @@ impl ReaderApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for issue in &doc.issues {
                         egui::Frame::new()
-                            .fill(Color32::WHITE)
+                            .fill(colors.card)
                             .corner_radius(5)
                             .inner_margin(10.)
                             .show(ui, |ui| {
                                 let color = if issue.severity == "error" {
-                                    Color32::from_rgb(185, 58, 58)
+                                    colors.danger
                                 } else if issue.severity == "warning" {
-                                    Color32::from_rgb(157, 109, 35)
+                                    colors.warning
                                 } else {
-                                    BLUE
+                                    accent()
                                 };
                                 ui.label(RichText::new(&issue.clause).color(color).strong());
                                 ui.label(&issue.message);
-                                ui.small(RichText::new(&issue.location).color(MUTED));
+                                ui.small(RichText::new(&issue.location).color(muted()));
                             });
                         ui.add_space(8.);
                     }
                     if let Some(cache) = self.cache.get(&self.page) {
                         if let Some(e) = &cache.error {
-                            ui.colored_label(Color32::from_rgb(185, 58, 58), e);
+                            ui.colored_label(colors.danger, e);
                         }
                         for w in &cache.warnings {
                             ui.label(w);
@@ -1506,7 +1525,7 @@ impl ReaderApp {
                         ("文档类型", &doc.metadata.doc_type),
                         ("格式版本", &doc.metadata.version),
                     ] {
-                        ui.label(RichText::new(k).color(MUTED).size(12.));
+                        ui.label(RichText::new(k).color(muted()).size(12.));
                         ui.label(if v.is_empty() { "未提供" } else { v });
                         ui.add_space(8.);
                     }
@@ -1519,10 +1538,11 @@ impl ReaderApp {
         }
     }
     fn toolbar(&mut self, ctx: &egui::Context) {
+        let p = palette();
         egui::TopBottomPanel::top("ribbon")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(p.panel)
                     .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
@@ -1588,7 +1608,9 @@ impl ReaderApp {
                         .and_then(|p| p.file_name())
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or("OFD / PDF 文档阅读器".into());
-                    ui.add(egui::Label::new(RichText::new(name).size(13.).color(MUTED)).truncate());
+                    ui.add(
+                        egui::Label::new(RichText::new(name).size(13.).color(muted())).truncate(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::rail(
                             ui,
@@ -1839,13 +1861,13 @@ impl ReaderApp {
             });
     }
     fn reading(&mut self, ui: &mut egui::Ui) {
+        let p = palette();
         let Some(doc) = self.doc.clone() else {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.19).max(45.));
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 16., Color32::from_rgb(228, 241, 252));
-                widgets::icon(ui.painter(), rect.shrink(18.), Icon::Single, BLUE);
+                ui.painter().rect_filled(rect, 16., p.tint);
+                widgets::icon(ui.painter(), rect.shrink(18.), Icon::Single, accent());
                 ui.add_space(22.);
                 ui.label(
                     RichText::new(if self.loading {
@@ -1860,7 +1882,7 @@ impl ReaderApp {
                 ui.label(
                     RichText::new("OFD 与 PDF · 连续阅读 · 本地打印")
                         .size(15.)
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.add_space(28.);
                 if self.loading {
@@ -1870,7 +1892,7 @@ impl ReaderApp {
                         egui::Button::new(
                             RichText::new("打开文档").color(Color32::WHITE).size(15.),
                         )
-                        .fill(BLUE)
+                        .fill(accent())
                         .min_size(Vec2::new(160., 42.)),
                     )
                     .clicked()
@@ -1878,12 +1900,12 @@ impl ReaderApp {
                     self.pick(ui.ctx())
                 }
                 ui.add_space(14.);
-                ui.small(RichText::new("拖入文档，或按 Ctrl + O").color(MUTED));
+                ui.small(RichText::new("拖入文档，或按 Ctrl + O").color(muted()));
                 ui.add_space(45.);
                 ui.label(
                     RichText::new("内置中文字体     Windows / Linux     文件只读保护")
                         .size(12.)
-                        .color(MUTED),
+                        .color(muted()),
                 );
             });
             return;
@@ -2016,9 +2038,8 @@ impl ReaderApp {
                 if local.intersects(viewport.expand(280.)) {
                     visible.push(i);
                     let shadow = rect.translate(Vec2::new(0., 2.)).expand(2.);
-                    ui.painter()
-                        .rect_filled(shadow, 1., Color32::from_black_alpha(18));
-                    ui.painter().rect_filled(rect, 0., Color32::WHITE);
+                    ui.painter().rect_filled(shadow, 1., p.shadow);
+                    ui.painter().rect_filled(rect, 0., p.paper);
                     let key = self.key(i);
                     let cached = self.cache.get(&i).filter(|c| c.key == key);
                     let texture = cached
@@ -2040,14 +2061,14 @@ impl ReaderApp {
                                 .and_then(|c| c.error.as_deref())
                                 .unwrap_or("正在渲染页面…"),
                             egui::FontId::proportional(14.),
-                            MUTED,
+                            muted(),
                         );
                     }
                     self.mark_interaction(ui, i, rect);
                     ui.painter().rect_stroke(
                         rect,
                         0.,
-                        Stroke::new(1., Color32::from_rgb(220, 225, 231)),
+                        Stroke::new(1., p.line),
                         egui::StrokeKind::Outside,
                     );
                     ui.painter().text(
@@ -2055,7 +2076,7 @@ impl ReaderApp {
                         egui::Align2::CENTER_CENTER,
                         format!("{} / {}", i + 1, doc.pages.len()),
                         egui::FontId::proportional(10.),
-                        MUTED,
+                        muted(),
                     );
                 }
             }
@@ -2090,6 +2111,7 @@ impl ReaderApp {
 impl eframe::App for ReaderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.dpi = ctx.pixels_per_point().clamp(0.5, 4.);
+        self.sync_theme(ctx);
         self.poll(ctx);
         self.poll_open_dialog(ctx);
         if self.slideshow.is_some() {
@@ -2139,11 +2161,12 @@ impl eframe::App for ReaderApp {
             self.fit = Fit::Manual;
             self.zoom = (self.zoom * delta).clamp(0.1, 4.);
         }
+        let p = palette();
         self.toolbar(ctx);
         egui::TopBottomPanel::bottom("statusbar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(248, 250, 252))
+                    .fill(p.panel)
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
@@ -2163,10 +2186,10 @@ impl eframe::App for ReaderApp {
                     if self.loading || self.busy || !self.pending.is_empty() {
                         ui.spinner();
                     }
-                    ui.label(RichText::new(&self.status).size(11.).color(MUTED));
+                    ui.label(RichText::new(&self.status).size(11.).color(muted()));
                     if let Some(doc) = &self.doc {
                         if doc.metadata.doc_type == "OFD-A" {
-                            ui.label(RichText::new("OFD-A · 只读").color(BLUE).size(11.));
+                            ui.label(RichText::new("OFD-A · 只读").color(accent()).size(11.));
                         }
                         if let Some(cache) = self.cache.get(&self.page) {
                             let n = cache.warnings.len() + usize::from(cache.error.is_some());
@@ -2178,7 +2201,7 @@ impl eframe::App for ReaderApp {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("内置中文字体").size(11.).color(MUTED));
+                        ui.label(RichText::new("内置中文字体").size(11.).color(muted()));
                         let mut percent = self.zoom * 100.;
                         if ui
                             .add(
@@ -2200,7 +2223,7 @@ impl eframe::App for ReaderApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(248, 250, 252))
+                    .fill(p.panel)
                     .inner_margin(egui::Margin::symmetric(3, 10)),
             )
             .show(ctx, |ui| {
@@ -2233,17 +2256,13 @@ impl eframe::App for ReaderApp {
                 .default_width(236.)
                 .min_width(210.)
                 .max_width(410.)
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(248, 250, 252))
-                        .inner_margin(12.),
-                )
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(12.))
                 .show(ctx, |ui| self.sidebar(ui));
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(243, 245, 248))
+                    .fill(p.canvas)
                     .inner_margin(egui::Margin::symmetric(4, 8)),
             )
             .show(ctx, |ui| self.reading(ui));
@@ -2358,6 +2377,9 @@ mod tests {
             screenshot_requested: false,
             ready_frames: 0,
             studio: Studio::default(),
+            theme_mode: settings::ThemeMode::Light,
+            active_theme: egui::Theme::Light,
+            applied_theme_mode: None,
             last_scroll: 0.,
             live_page: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -2376,6 +2398,50 @@ mod tests {
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.reading(ui));
         });
+    }
+    #[test]
+    fn explicit_theme_switches_egui_and_custom_palette() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.theme_mode = settings::ThemeMode::Dark;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_theme(ctx);
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+            app.theme_mode = settings::ThemeMode::Light;
+            app.sync_theme(ctx);
+            assert_eq!(ctx.theme(), egui::Theme::Light);
+        });
+        assert_eq!(palette().panel, widgets::Palette::LIGHT.panel);
+        widgets::set_palette(widgets::Palette::LIGHT);
+    }
+    #[test]
+    fn system_theme_change_updates_custom_palette() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.theme_mode = settings::ThemeMode::System;
+        let _ = ctx.run(
+            egui::RawInput {
+                system_theme: Some(egui::Theme::Light),
+                ..Default::default()
+            },
+            |ctx| {
+                app.sync_theme(ctx);
+                assert_eq!(ctx.theme(), egui::Theme::Light);
+            },
+        );
+        assert_eq!(palette().panel, widgets::Palette::LIGHT.panel);
+        let _ = ctx.run(
+            egui::RawInput {
+                system_theme: Some(egui::Theme::Dark),
+                ..Default::default()
+            },
+            |ctx| {
+                app.sync_theme(ctx);
+                assert_eq!(ctx.theme(), egui::Theme::Dark);
+            },
+        );
+        assert_eq!(palette().panel, widgets::Palette::DARK.panel);
+        widgets::set_palette(widgets::Palette::LIGHT);
     }
     #[test]
     fn wheel_scrolls_continuous_reader_across_pages() {

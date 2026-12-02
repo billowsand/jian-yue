@@ -1,4 +1,6 @@
+use super::settings::{self, ThemeMode};
 use super::*;
+use crate::ui::{accent, muted, palette};
 use anyhow::{Context, Result, ensure};
 use ofd_reader::{
     conversion::{self, Format},
@@ -267,13 +269,10 @@ pub(super) fn window_icon() -> egui::IconData {
     }
 }
 fn button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let p = palette();
     ui.add(
         egui::Button::new(label)
-            .fill(if selected {
-                Color32::from_rgb(221, 240, 254)
-            } else {
-                Color32::from_rgb(244, 247, 250)
-            })
+            .fill(if selected { p.selected } else { p.control })
             .min_size(Vec2::new(70., 34.)),
     )
     .clicked()
@@ -531,7 +530,8 @@ impl ReaderApp {
                             }
                         }
                         ui.label(
-                            RichText::new("页面外观转换；文本、附件、签名结构不保留").color(MUTED),
+                            RichText::new("页面外观转换；文本、附件、签名结构不保留")
+                                .color(muted()),
                         );
                     }
                     WorkTab::Sign => {
@@ -573,6 +573,34 @@ impl ReaderApp {
                         }
                     }
                     WorkTab::Settings => {
+                        ui.label(RichText::new("外观").color(muted()));
+                        let system = ui.ctx().system_theme();
+                        let system_label = match system {
+                            Some(egui::Theme::Dark) => "深色",
+                            Some(egui::Theme::Light) => "浅色",
+                            None => "未知",
+                        };
+                        let mut theme_changed = false;
+                        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                            let mut response =
+                                ui.selectable_label(self.theme_mode == mode, mode.label());
+                            if mode == ThemeMode::System {
+                                response = response.on_hover_text(format!(
+                                    "跟随 Windows 明暗设置（当前：{system_label}）"
+                                ));
+                            }
+                            if response.clicked() && self.theme_mode != mode {
+                                self.theme_mode = mode;
+                                theme_changed = true;
+                            }
+                        }
+                        if theme_changed {
+                            if let Err(e) = settings::save_theme(self.theme_mode) {
+                                self.status = format!("外观已切换，但保存失败：{e}");
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        ui.separator();
                         ui.checkbox(&mut self.studio.default_ofd, ".ofd");
                         ui.checkbox(&mut self.studio.default_pdf, ".pdf");
                         if ui
@@ -597,7 +625,7 @@ impl ReaderApp {
                             } else {
                                 "设置当前用户的文件关联，程序应保留在稳定路径。"
                             })
-                            .color(MUTED),
+                            .color(muted()),
                         );
                     }
                     _ => (),
@@ -742,7 +770,7 @@ impl ReaderApp {
             ui.painter().rect_stroke(
                 selected.expand(2.),
                 1.,
-                Stroke::new(1.5, BLUE),
+                Stroke::new(1.5, accent()),
                 egui::StrokeKind::Outside,
             );
         }
@@ -930,7 +958,7 @@ impl ReaderApp {
                     ui.painter().rect_stroke(
                         egui::Rect::from_two_pos(begin, pos),
                         0.,
-                        Stroke::new(1.5, BLUE),
+                        Stroke::new(1.5, accent()),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1102,7 +1130,7 @@ impl ReaderApp {
                 .show(ctx, |ui| {
                     ui.label("按页面外观重建为新文档，包含当前的标注、文字、印章和页面调整。");
                     ui.colored_label(
-                        Color32::from_rgb(155, 107, 30),
+                        palette().warning,
                         "输出为栅格化页面，不保留原文字层、附件、表单、签名结构。",
                     );
                     ui.add_space(10.);
@@ -1185,7 +1213,7 @@ impl ReaderApp {
             let mut sign = false;
             egui::Window::new("证书数字签名").open(&mut open).resizable(false).default_width(500.).show(ctx,|ui|{
             ui.label(if self.studio.native{"PDF 内嵌签名：RSA / SHA-256，adbe.pkcs7.detached。"}else{"OFD/PDF 文件分离签名：生成 .p7s，绑定整个原文件。"});ui.small("不支持 SM2/国密签章或硬件证书；不验证 CA 信任链、吊销状态、可信时间戳。可见印章需单独添加并保存后再签名。");if ui.button("选择 P12 / PFX 证书").clicked(){self.studio.certificate=rfd::FileDialog::new().add_filter("带私钥证书包",&["p12","pfx"]).pick_file();}ui.label(self.studio.certificate.as_ref().map(|p|p.display().to_string()).unwrap_or("尚未选择证书".into()));ui.add(egui::TextEdit::singleline(&mut self.studio.password).password(true).hint_text("证书包密码（不保存到项目）"));ui.add(egui::TextEdit::singleline(&mut self.studio.reason).hint_text("签名原因"));
-            if !self.studio.unchanged(){ui.colored_label(Color32::from_rgb(174,92,25),"工作副本已有编辑。请先保存新文档、打开该文档，再对它签名。");}
+            if !self.studio.unchanged(){ui.colored_label(palette().warning,"工作副本已有编辑。请先保存新文档、打开该文档，再对它签名。");}
             if ui.add_enabled(self.studio.unchanged()&&self.studio.certificate.is_some()&&!self.busy,egui::Button::new("签名并保存新文件")).clicked(){sign=true}});
             self.studio.sign_open = open;
             if !open {
@@ -1515,6 +1543,7 @@ impl ReaderApp {
         if !hovering {
             return;
         }
+        let p = palette();
         let layer = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("document-drop-hint"),
@@ -1522,11 +1551,11 @@ impl ReaderApp {
         let rect = ctx.content_rect();
         layer.rect_filled(rect, 0., Color32::from_black_alpha(80));
         let box_rect = egui::Rect::from_center_size(rect.center(), Vec2::new(410., 100.));
-        layer.rect_filled(box_rect, 12., Color32::WHITE);
+        layer.rect_filled(box_rect, 12., p.card);
         layer.rect_stroke(
             box_rect,
             12.,
-            Stroke::new(2., BLUE),
+            Stroke::new(2., p.accent),
             egui::StrokeKind::Inside,
         );
         layer.text(
@@ -1534,7 +1563,7 @@ impl ReaderApp {
             egui::Align2::CENTER_CENTER,
             "松开鼠标，打开 OFD / PDF 文档",
             egui::FontId::proportional(21.),
-            INK,
+            p.ink,
         );
     }
 }

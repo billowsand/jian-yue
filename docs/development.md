@@ -69,6 +69,47 @@ Linux 链接目标指定 glibc 2.28 下限，最终依赖版本需以验证记�
 
 GitHub Actions 配置了六个原生/相应交叉目标。该文件仅提供 CI 配置，本地创建它并不等于已在 GitHub 上执行；ARM64 托管运行器能否使用也取决于仓库和账户条件。
 
+## Windows 安装包
+
+```powershell
+.\scripts\package-windows.ps1
+.\scripts\package-windows.ps1 -Target i686-pc-windows-msvc
+.\scripts\package-windows.ps1 -Target aarch64-pc-windows-msvc
+.\scripts\package-windows.ps1 -SkipBuild
+```
+
+脚本读取 `Cargo.toml` 的版本号，按 `scripts/build.ps1` 的 release 配置编译，MSVC 目标默认静态链接 CRT，测试机不需要另外安装 VC++ 运行库。之后把 `简阅.exe`、README、LICENSE、`docs` 和 `samples` 收集到 `target\windows-package`，由 `packaging\windows\jian-yue.nsi` 生成安装包。
+
+- 输出：`dist\jian-yue-<版本>-windows-<x64|x86|arm64>-setup.exe`、同名 `.sha256` 和 `BUILD-INFO.txt`。
+- 安装位置：`%LOCALAPPDATA%\Programs\JianYue`；写入 HKCU，不请求管理员权限，卸载不删除用户自己放入安装目录的文件。
+- 安装包创建开始菜单/可选桌面快捷方式，并写入当前用户的“应用和功能”条目；不强制修改 `.ofd`/`.pdf` 默认打开方式，仍由程序“设置”页显式注册。
+- NSIS 未安装时自动下载固定版本 3.13（优先 GitHub 镜像，回退 SourceForge），并校验 SHA256 后解压到 `tools`。离线环境可用 `-NsisPath` 指定已有 `makensis.exe`。
+- 产物未做 Authenticode 签名，Windows 可能显示“未知发布者”；这只是测试用构建，正式发布应先签名。
+- ARM64 安装包使用 x86 NSIS 引导程序，在 ARM64 Windows 上通过系统仿真运行；程序本体为目标架构。
+
+静默安装、启动和卸载可用于自动验证：
+
+```powershell
+& .\dist\jian-yue-0.3.0-windows-x64-setup.exe /S "/D=$PWD\tmp\install-test"
+& .\tmp\install-test\简阅.exe --version
+& .\tmp\install-test\Uninstall.exe /S
+```
+
+注意：NSIS 的 `/D` 必须是最后一个参数；路径含空格时从 `cmd.exe` 直接调用，避免 PowerShell 额外加引号。
+
+## 外观与主题
+
+- `src/ui.rs` 的 `Palette` 定义浅色/深色两套语义色（文字、面板、画布、卡片、选中、警告等）；`install_styles` 同时安装两套 egui 样式。
+- `src/settings.rs` 的 `ThemeMode` 有 `System`、`Light`、`Dark` 三态，保存在当前用户配置中：Windows 为 `%APPDATA%\JianYue\settings.json`，Linux 为 `$XDG_CONFIG_HOME/jian-yue/settings.json`（无该变量时用 `~/.config`）。
+- 跟随系统时读取 winit 的系统主题，并在 Windows 的 `ThemeChanged` 后实时更新调色板；显式选择浅色/深色时通过 `ViewportCommand::SetTheme` 同步 Windows 标题栏。
+- `--theme system|light|dark` 可临时覆盖本次启动的外观，不写入设置文件，便于截图和自动化测试：
+
+```powershell
+target\release\jian-yue.exe samples\demo.ofd --screenshot dark.png --theme dark
+```
+
+深色主题只改变程序界面（工具栏、侧栏、状态栏、对话框等），文档页面仍保持纸张白色，避免改变文档内容的外观。
+
 ## 维护检查
 
 ```sh

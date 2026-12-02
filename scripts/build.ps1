@@ -1,5 +1,9 @@
 param([ValidateSet('check','test','build','release','fmt','clippy')][string]$Task='release',[string]$Target='')
 $ErrorActionPreference='Stop'
+# PowerShell 7.3+ 会把原生程序写到 stderr 的警告当成错误；cargo 的警告不应中断构建。
+if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
 $projectRoot=Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
 try {
@@ -21,6 +25,10 @@ try {
         default { @($Task,'--locked') }
     }
     if ($Target -and $Task -notin @('fmt','clippy')) { $cargoArgs+=@('--target',$Target) }
-    & $cargo @cargoArgs
+    # Windows PowerShell 5.1 在 ErrorActionPreference=Stop 时会把原生 stderr
+    # 当成终止错误；cargo 的 warning 不应中断构建，退出码另行检查。
+    $oldPreference=$ErrorActionPreference
+    $ErrorActionPreference='Continue'
+    try { & $cargo @cargoArgs } finally { $ErrorActionPreference=$oldPreference }
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed: $LASTEXITCODE" }
 } finally { Pop-Location }

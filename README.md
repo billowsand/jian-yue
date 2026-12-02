@@ -19,6 +19,7 @@ Rust 编写的 **OFD / PDF 文档阅读器**，面向 Windows、Linux，以及 x
 - **签章**：印章图片贴入页面；P12/PFX RSA 证书对 PDF 做 CMS 数字签名；生成并验证独立 .p7s 完整性签名。
 - **打印**：支持页范围、份数、DPI，可直达系统打印机，也可另存打印用 PDF。
 - **系统集成**：可注册 .ofd / .pdf 默认打开程序，支持拖入文件打开。
+- **外观**：浅色 / 深色 / 跟随 Windows 明暗设置，选择会记住；也可用 `--theme` 临时覆盖。
 
 
 ## 使用
@@ -38,6 +39,7 @@ Windows 解压对应架构发布包，运行 简阅.exe；Linux 解压后运行 
 | 打印 | Ctrl+P 或打印按钮 |
 | 导出 | 文件菜单中的 PNG、全文文字、检查报告；附件面板另存 |
 | 全屏 | 工具栏按钮或 F11，Esc 退出 |
+| 切换外观 | “设置”页选择“跟随系统 / 浅色 / 深色” |
 | 幻灯片播放 | F5 或工具栏“播放”；←/→、空格、PageUp/PageDown 翻页，S 切换平铺/拉伸，F 全屏，Esc 退出 |
 
 多文档 OFD 包可在“文档信息”面板切换包内文档。OFD-A 显示只读提示。程序只修改工作副本，所有导出路径都检查是否与原件冲突。
@@ -142,6 +144,17 @@ Rust 1.90.0，依赖由 Cargo.lock 固定。
 .\scripts\build.ps1 -Task test
 .\scripts\build.ps1 -Task release
 ```
+
+生成 Windows 测试安装包（NSIS，按当前用户安装，无需管理员权限）：
+
+```powershell
+.\scripts\package-windows.ps1
+# 可选：32 位 / ARM64
+.\scripts\package-windows.ps1 -Target i686-pc-windows-msvc
+.\scripts\package-windows.ps1 -Target aarch64-pc-windows-msvc
+```
+
+安装包输出到 `dist\jian-yue-<版本>-windows-<架构>-setup.exe`，同时生成 SHA256 和构建信息。首次运行会自动下载并校验 NSIS 3.13 到工程 `tools` 目录。安装包默认未签名，适合本地测试；正式分发前应使用代码签名证书签名。
 
 ```sh
 # Debian / Ubuntu 原生构建

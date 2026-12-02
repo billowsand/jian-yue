@@ -1,8 +1,150 @@
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
-pub const INK: Color32 = Color32::from_rgb(48, 58, 76);
-pub const MUTED: Color32 = Color32::from_rgb(122, 133, 151);
-pub const BLUE: Color32 = Color32::from_rgb(24, 142, 216);
-pub const LINE: Color32 = Color32::from_rgb(225, 230, 237);
+use std::cell::Cell;
+
+/// 简阅的自定义配色。egui 的 Visuals 负责标准控件，这里负责图标、卡片、
+/// 画布和自定义绘制的颜色；两套值都按同一套语义定义。
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub ink: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub line: Color32,
+    pub panel: Color32,
+    pub canvas: Color32,
+    pub card: Color32,
+    pub control: Color32,
+    pub hover: Color32,
+    pub selected: Color32,
+    pub tint: Color32,
+    pub disabled: Color32,
+    pub danger: Color32,
+    pub warning: Color32,
+    pub shadow: Color32,
+    pub paper: Color32,
+}
+
+impl Palette {
+    pub const LIGHT: Self = Self {
+        ink: Color32::from_rgb(48, 58, 76),
+        muted: Color32::from_rgb(122, 133, 151),
+        accent: Color32::from_rgb(24, 142, 216),
+        line: Color32::from_rgb(225, 230, 237),
+        panel: Color32::from_rgb(248, 250, 252),
+        canvas: Color32::from_rgb(243, 245, 248),
+        card: Color32::WHITE,
+        control: Color32::from_rgb(244, 247, 250),
+        hover: Color32::from_rgb(242, 246, 250),
+        selected: Color32::from_rgb(230, 243, 253),
+        tint: Color32::from_rgb(228, 241, 252),
+        disabled: Color32::from_rgb(190, 198, 208),
+        danger: Color32::from_rgb(185, 58, 58),
+        warning: Color32::from_rgb(157, 109, 35),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 18),
+        paper: Color32::WHITE,
+    };
+
+    pub const DARK: Self = Self {
+        ink: Color32::from_rgb(228, 232, 238),
+        muted: Color32::from_rgb(154, 164, 177),
+        accent: Color32::from_rgb(77, 171, 224),
+        line: Color32::from_rgb(58, 66, 78),
+        panel: Color32::from_rgb(30, 34, 40),
+        canvas: Color32::from_rgb(19, 22, 26),
+        card: Color32::from_rgb(38, 43, 50),
+        control: Color32::from_rgb(43, 49, 57),
+        hover: Color32::from_rgb(48, 55, 65),
+        selected: Color32::from_rgb(37, 60, 80),
+        tint: Color32::from_rgb(30, 50, 68),
+        disabled: Color32::from_rgb(92, 101, 113),
+        danger: Color32::from_rgb(226, 118, 118),
+        warning: Color32::from_rgb(218, 170, 90),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
+        paper: Color32::WHITE,
+    };
+
+    pub const fn for_theme(theme: egui::Theme) -> Self {
+        match theme {
+            egui::Theme::Light => Self::LIGHT,
+            egui::Theme::Dark => Self::DARK,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_PALETTE: Cell<Palette> = const { Cell::new(Palette::LIGHT) };
+}
+
+pub fn set_palette(palette: Palette) {
+    ACTIVE_PALETTE.with(|active| active.set(palette));
+}
+
+pub fn palette() -> Palette {
+    ACTIVE_PALETTE.with(Cell::get)
+}
+
+pub fn muted() -> Color32 {
+    palette().muted
+}
+
+pub fn accent() -> Color32 {
+    palette().accent
+}
+
+pub fn line() -> Color32 {
+    palette().line
+}
+
+/// 同时安装浅色和深色两套 egui 样式；之后由 `Context::theme` 自动选取。
+/// 自定义调色板由应用在主题变化时通过 `set_palette` 更新。
+pub fn install_styles(ctx: &egui::Context) {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let p = Palette::for_theme(theme);
+        let mut visuals = theme.default_visuals();
+        visuals.override_text_color = Some(p.ink);
+        visuals.weak_text_color = Some(p.muted);
+        visuals.panel_fill = p.panel;
+        visuals.window_fill = p.card;
+        visuals.faint_bg_color = p.card;
+        visuals.extreme_bg_color = p.canvas;
+        visuals.text_edit_bg_color = Some(p.canvas);
+        visuals.code_bg_color = p.canvas;
+        visuals.hyperlink_color = p.accent;
+        visuals.warn_fg_color = p.warning;
+        visuals.error_fg_color = p.danger;
+        visuals.window_stroke = Stroke::new(1., p.line);
+        visuals.selection.bg_fill = p.selected;
+        visuals.selection.stroke = Stroke::new(1., p.accent);
+        visuals.widgets.noninteractive.bg_fill = p.panel;
+        visuals.widgets.noninteractive.weak_bg_fill = p.panel;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., p.line);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1., p.ink);
+        visuals.widgets.inactive.bg_fill = p.control;
+        visuals.widgets.inactive.weak_bg_fill = p.control;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1., p.line);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1., p.ink);
+        visuals.widgets.hovered.bg_fill = p.hover;
+        visuals.widgets.hovered.weak_bg_fill = p.hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1., p.accent);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1., p.ink);
+        visuals.widgets.active.bg_fill = p.selected;
+        visuals.widgets.active.weak_bg_fill = p.selected;
+        visuals.widgets.active.bg_stroke = Stroke::new(1., p.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1., p.ink);
+        visuals.widgets.open = visuals.widgets.active;
+
+        ctx.set_visuals_of(theme, visuals);
+        ctx.style_mut_of(theme, |style| {
+            style.spacing.item_spacing = Vec2::new(8., 7.);
+            style.spacing.button_padding = Vec2::new(11., 6.);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(13.));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(13.));
+        });
+    }
+}
 #[derive(Clone, Copy)]
 pub enum Icon {
     Open,
@@ -200,23 +342,20 @@ pub fn tool(
     enabled: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(57., 62.), egui::Sense::click());
+    let p = palette();
     if selected || response.hovered() {
         ui.painter().rect_filled(
             rect.shrink(2.),
             5.,
-            if selected {
-                Color32::from_rgb(230, 243, 253)
-            } else {
-                Color32::from_rgb(242, 246, 250)
-            },
+            if selected { p.selected } else { p.hover },
         );
     }
     let color = if !enabled {
-        Color32::from_rgb(190, 198, 208)
+        p.disabled
     } else if selected {
-        BLUE
+        p.accent
     } else {
-        INK
+        p.ink
     };
     icon(
         ui.painter(),
@@ -242,19 +381,18 @@ pub fn tool(
 }
 pub fn rail(ui: &mut egui::Ui, kind: Icon, label: &str, selected: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(36., 38.), egui::Sense::click());
+    let p = palette();
     if selected {
-        ui.painter()
-            .rect_filled(rect.shrink(3.), 5., Color32::from_rgb(225, 240, 252));
+        ui.painter().rect_filled(rect.shrink(3.), 5., p.selected);
     }
     if response.hovered() {
-        ui.painter()
-            .rect_filled(rect.shrink(3.), 5., Color32::from_rgb(231, 236, 243));
+        ui.painter().rect_filled(rect.shrink(3.), 5., p.hover);
     }
     icon(
         ui.painter(),
         egui::Rect::from_center_size(rect.center(), Vec2::splat(20.)),
         kind,
-        if selected { BLUE } else { MUTED },
+        if selected { p.accent } else { p.muted },
     );
     response.on_hover_text(label)
 }
@@ -262,6 +400,6 @@ pub fn divider(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9., 48.), egui::Sense::hover());
     ui.painter().line_segment(
         [rect.center_top(), rect.center_bottom()],
-        Stroke::new(1., LINE),
+        Stroke::new(1., line()),
     );
 }
