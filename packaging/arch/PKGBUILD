@@ -1,0 +1,73 @@
+# Arch / Omarchy pacman 包（产出 .pkg.tar.zst）。
+#
+# 用法（仓库根目录）：
+#   scripts/package-arch.sh            # 编译并打包
+#   scripts/package-arch.sh --install  # 打包后 sudo pacman -U
+#
+# 包内容：
+#   /usr/bin/jian-yue
+#   /usr/share/applications/jian-yue.desktop
+#   /usr/share/icons/hicolor/*/apps/jian-yue.png
+#   /usr/share/mime/packages/jian-yue.xml
+#   /usr/share/licenses/jian-yue/*
+#
+# 版本号只有一个来源：仓库根目录 Cargo.toml 的 version；打包脚本会同步这里。
+pkgname=jian-yue
+pkgver=0.3.0
+pkgrel=3
+pkgdesc='简阅：本地 OFD / PDF 文档阅读器'
+arch=('x86_64')
+url='https://github.com/lapin2024/jian-yue'
+license=('MIT')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'libglvnd'          # libGL / libEGL
+  'libx11'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxcursor'
+  'libxi'
+  'libxrandr'
+  'wayland'           # libwayland-client / libwayland-egl
+  'xdg-desktop-portal' # rfd 文件选择器
+)
+optdepends=(
+  'cups: 打印到 CUPS 打印机'
+  'xdg-utils: 设置 OFD/PDF 默认打开程序'
+  'shared-mime-info: 注册 OFD MIME 类型'
+)
+makedepends=('rust')
+provides=('jian-yue')
+conflicts=('jian-yue-bin' 'jian-yue-git')
+install=jian-yue.install
+source=()
+sha256sums=()
+
+# 没有 source() 时 $startdir 就是本 PKGBUILD 所在目录；仓库根在它上面两级。
+_repo_root() {
+  cd "$startdir/../.." && pwd
+}
+
+build() {
+  cd "$(_repo_root)"
+  cargo build --release --locked --bin jian-yue
+}
+
+package() {
+  cd "$(_repo_root)"
+  install -Dm755 target/release/jian-yue "$pkgdir/usr/bin/jian-yue"
+  install -Dm644 assets/icons/jian-yue.desktop \
+    "$pkgdir/usr/share/applications/jian-yue.desktop"
+  for size in 32 48 64 96 128 256 512; do
+    install -Dm644 "assets/icons/icon-$size.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/jian-yue.png"
+  done
+  install -Dm644 packaging/arch/jian-yue.xml \
+    "$pkgdir/usr/share/mime/packages/jian-yue.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 assets/fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+  install -Dm644 docs/third-party-notices.md \
+    "$pkgdir/usr/share/licenses/$pkgname/third-party-notices.md"
+}

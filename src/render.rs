@@ -222,6 +222,36 @@ impl Renderer {
     pub fn render_overlay(&mut self, page: &Page, zoom: f32) -> Result<Rendered> {
         self.render_inner(page, zoom, 0, true)
     }
+    /// Renders exactly `width` x `height` pixels, scaling each axis independently.
+    ///
+    /// Slideshows use this for the stretch mode so a page fills the screen without
+    /// going through a blurry bitmap upscale.
+    pub fn render_pixels(
+        &mut self,
+        page: &Page,
+        width: u32,
+        height: u32,
+        rotation: u32,
+    ) -> Result<Rendered> {
+        ensure!(rotation.is_multiple_of(90), "旋转角度必须是 90 的倍数");
+        let (w, h) = if rotation % 180 == 90 {
+            (page.area.h, page.area.w)
+        } else {
+            (page.area.w, page.area.h)
+        };
+        ensure!(w > 0. && h > 0., "页面尺寸无效");
+        let (sx, sy) = (width as f32 / w, height as f32 / h);
+        self.render_scaled(page, width, height, sx, sy, rotation, false)
+    }
+    pub fn render_overlay_pixels(
+        &mut self,
+        page: &Page,
+        width: u32,
+        height: u32,
+    ) -> Result<Rendered> {
+        let (sx, sy) = (width as f32 / page.area.w, height as f32 / page.area.h);
+        self.render_scaled(page, width, height, sx, sy, 0, true)
+    }
     fn render_inner(
         &mut self,
         page: &Page,
@@ -238,6 +268,19 @@ impl Renderer {
         };
         let width = (w * scale).ceil() as u32;
         let height = (h * scale).ceil() as u32;
+        self.render_scaled(page, width, height, scale, scale, rotation, transparent)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_scaled(
+        &mut self,
+        page: &Page,
+        width: u32,
+        height: u32,
+        sx: f32,
+        sy: f32,
+        rotation: u32,
+        transparent: bool,
+    ) -> Result<Rendered> {
         ensure!(
             width > 0
                 && height > 0
@@ -256,7 +299,7 @@ impl Renderer {
             270 => Matrix([0., -1., 1., 0., 0., page.area.w]),
             _ => Matrix::default(),
         };
-        let transform = Matrix::scale(scale, scale)
+        let transform = Matrix::scale(sx, sy)
             .concat(rot)
             .concat(Matrix::translate(-page.area.x, -page.area.y));
         let mut warnings = BTreeSet::new();

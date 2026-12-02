@@ -113,6 +113,14 @@ fn page_reordering_deletion_and_rotation() {
         .render(&mut Renderer::with_system_fonts(false), 0, 0.25, 0)
         .unwrap();
     assert!(r.pixmap.width() > r.pixmap.height());
+    let r = edited
+        .render_pixels(&mut Renderer::with_system_fonts(false), 0, 640, 360, 0)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (640, 360));
+    let r = edited
+        .render_pixels(&mut Renderer::with_system_fonts(false), 0, 640, 360, 90)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (640, 360));
 }
 #[test]
 fn ofda_refuses_editing_at_core_layer() {

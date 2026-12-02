@@ -446,6 +446,26 @@ pub fn paint(
         return Ok(());
     }
     let overlay = renderer.render_overlay(&overlay_page(area, marks)?, zoom)?;
+    merge_overlay(base, overlay);
+    Ok(())
+}
+/// Paints annotations into a bitmap of an arbitrary size (slideshow rendering).
+pub fn paint_pixels(
+    renderer: &mut Renderer,
+    base: &mut Rendered,
+    area: Rect,
+    marks: &[Mark],
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let overlay = renderer.render_overlay_pixels(&overlay_page(area, marks)?, width, height)?;
+    merge_overlay(base, overlay);
+    Ok(())
+}
+fn merge_overlay(base: &mut Rendered, overlay: Rendered) {
     base.pixmap.draw_pixmap(
         0,
         0,
@@ -455,5 +475,4 @@ pub fn paint(
         None,
     );
     base.warnings.extend(overlay.warnings);
-    Ok(())
 }

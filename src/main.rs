@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 mod app;
 #[cfg(feature = "desktop")]
+mod present;
+#[cfg(feature = "desktop")]
 mod ui;
 
 fn main() {
@@ -22,7 +24,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "简阅 {}\n\n桌面: jian-yue [document.ofd|document.pdf]\n检查: jian-yue --inspect document.ofd [--output report.json]\n渲染: jian-yue --render document.ofd --output page.png [--page 1] [--zoom 1.5] [--rotate 90]\n文本: jian-yue --text document.ofd --output text.txt\n附件: jian-yue --extract-attachment document.ofd --attachment 1 --output file.txt\n多文档: 以上命令可以附加 --document 1（序号从 1 开始）\n打印文件: jian-yue --print-pdf document.ofd --pages 1-3 --output print.pdf\n转换: jian-yue --convert document.pdf --output document.ofd [--project document.reader.json]\n签名: jian-yue --sign document.pdf --certificate certificate.p12 --output signed.pdf [--detached]\n验签: jian-yue --verify-signature signed.pdf [--signature document.p7s]\n界面截图测试: jian-yue document.ofd --screenshot screen.png\n",
+            "简阅 {}\n\n桌面: jian-yue [document.ofd|document.pdf]\n演示: jian-yue --present document.pdf\n检查: jian-yue --inspect document.ofd [--output report.json]\n渲染: jian-yue --render document.ofd --output page.png [--page 1] [--zoom 1.5] [--rotate 90]\n文本: jian-yue --text document.ofd --output text.txt\n附件: jian-yue --extract-attachment document.ofd --attachment 1 --output file.txt\n多文档: 以上命令可以附加 --document 1（序号从 1 开始）\n打印文件: jian-yue --print-pdf document.ofd --pages 1-3 --output print.pdf\n转换: jian-yue --convert document.pdf --output document.ofd [--project document.reader.json]\n签名: jian-yue --sign document.pdf --certificate certificate.p12 --output signed.pdf [--detached]\n验签: jian-yue --verify-signature signed.pdf [--signature document.p7s]\n界面截图测试: jian-yue document.ofd --screenshot screen.png\n",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -240,6 +242,7 @@ fn run() -> Result<()> {
                 .unwrap_or(1),
             option(&args, "--project").map(PathBuf::from),
             option(&args, "--tab").unwrap_or("read".into()),
+            args.iter().any(|a| a == "--present"),
         )
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         Ok(())

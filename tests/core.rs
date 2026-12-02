@@ -553,6 +553,44 @@ fn renderer_supports_rotation() {
     assert_eq!(pixel(&r.pixmap, 22., 8.), [255, 0, 0, 255]);
 }
 #[test]
+fn renderer_exact_pixels_scale_each_axis() {
+    let d = parser::from_bytes(&fixture(red_path(), "", "", &[])).unwrap();
+    let r = Renderer::new()
+        .render_pixels(&d.pages[0], 400, 200, 0)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (400, 200));
+    let px = |x: u32, y: u32| {
+        let start = ((y * r.pixmap.width() + x) * 4) as usize;
+        &r.pixmap.data()[start..start + 4]
+    };
+    assert_eq!(px(80, 53), [255, 0, 0, 255]);
+    assert_eq!(px(30, 20), [255, 255, 255, 255]);
+}
+#[test]
+fn renderer_exact_pixels_supports_rotation() {
+    let d = parser::from_bytes(&fixture(red_path(), "", "", &[])).unwrap();
+    let r = Renderer::new()
+        .render_pixels(&d.pages[0], 200, 400, 90)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (200, 400));
+    let start = ((80 * r.pixmap.width() + 146) * 4) as usize;
+    assert_eq!(&r.pixmap.data()[start..start + 4], [255, 0, 0, 255]);
+}
+#[test]
+fn document_exact_pixels_works_for_pdf_and_ofd() {
+    use ofd_reader::document::Document;
+    let ofd = Document::from_ofd(parser::from_bytes(&fixture(red_path(), "", "", &[])).unwrap());
+    let r = ofd
+        .render_pixels(&mut Renderer::new(), 0, 320, 160, 0)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (320, 160));
+    let pdf = Document::pdf_from_bytes(include_bytes!("../samples/demo.pdf").to_vec()).unwrap();
+    let r = pdf
+        .render_pixels(&mut Renderer::with_system_fonts(false), 0, 640, 360, 0)
+        .unwrap();
+    assert_eq!((r.pixmap.width(), r.pixmap.height()), (640, 360));
+}
+#[test]
 fn renderer_limits_memory() {
     let d = parser::from_bytes(&fixture(red_path(), "", "", &[])).unwrap();
     let mut p = d.pages[0].clone();

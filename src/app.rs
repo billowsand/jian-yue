@@ -1,6 +1,9 @@
 #[path = "studio.rs"]
 mod studio;
-use crate::ui::{self as widgets, BLUE, INK, Icon, LINE, MUTED};
+use crate::{
+    present::{self, Presentation, SlideKey},
+    ui::{self as widgets, BLUE, INK, Icon, LINE, MUTED},
+};
 use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use ofd_reader::{
     document::Document,
@@ -48,6 +51,10 @@ enum Command {
         key: Key,
         thumb: bool,
     },
+    RenderSlide {
+        doc: Arc<Document>,
+        key: SlideKey,
+    },
     Export {
         doc: Arc<Document>,
         source: PathBuf,
@@ -72,6 +79,13 @@ enum Reply {
         result: Result<Rendered, String>,
         key: Key,
         thumb: bool,
+    },
+    SlideRendered {
+        result: Result<Rendered, String>,
+        key: SlideKey,
+    },
+    SlideSkipped {
+        key: SlideKey,
     },
     Done(Result<String, String>),
     Printers(Result<Vec<String>, String>),
@@ -118,6 +132,7 @@ pub fn launch(
     start_page: usize,
     project_path: Option<PathBuf>,
     initial_tab: String,
+    present: bool,
 ) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -142,6 +157,7 @@ pub fn launch(
                 start_page,
                 project_path,
                 initial_tab,
+                present,
             )))
         }),
     )
@@ -162,6 +178,9 @@ struct ReaderApp {
     dpi: f32,
     continuous: bool,
     fullscreen: bool,
+    slideshow: Option<Presentation>,
+    present_on_load: bool,
+    open_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     cache: BTreeMap<usize, Cached>,
     pending: BTreeMap<usize, Key>,
     thumbnails: BTreeMap<usize, TextureHandle>,
@@ -186,6 +205,7 @@ struct ReaderApp {
     live_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 impl ReaderApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cc: &eframe::CreationContext<'_>,
         path: Option<PathBuf>,
@@ -194,6 +214,7 @@ impl ReaderApp {
         start_page: usize,
         project_path: Option<PathBuf>,
         initial_tab: String,
+        present: bool,
     ) -> Self {
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
@@ -275,6 +296,29 @@ impl ReaderApp {
                                 }
                             }
                         }
+                        Command::RenderSlide { doc, key } => {
+                            if key.generation
+                                != worker_generation.load(std::sync::atomic::Ordering::Relaxed)
+                                || key.page.abs_diff(
+                                    worker_page.load(std::sync::atomic::Ordering::Relaxed),
+                                ) > 2
+                            {
+                                Reply::SlideSkipped { key }
+                            } else {
+                                Reply::SlideRendered {
+                                    result: doc
+                                        .render_pixels(
+                                            &mut renderer,
+                                            key.page,
+                                            key.width,
+                                            key.height,
+                                            key.rotation,
+                                        )
+                                        .map_err(|e| format!("{e:#}")),
+                                    key,
+                                }
+                            }
+                        }
                         Command::Export {
                             doc,
                             source,
@@ -346,6 +390,9 @@ impl ReaderApp {
             dpi: 1.,
             continuous: !single,
             fullscreen: false,
+            slideshow: None,
+            present_on_load: present,
+            open_dialog: None,
             cache: BTreeMap::new(),
             pending: BTreeMap::new(),
             thumbnails: BTreeMap::new(),
@@ -392,6 +439,7 @@ impl ReaderApp {
         self.path = Some(path.clone());
         self.document_index = index;
         self.doc = None;
+        self.slideshow = None;
         self.cache.clear();
         self.pending.clear();
         self.thumbnails.clear();
@@ -409,15 +457,48 @@ impl ReaderApp {
             generation: self.generation,
         });
     }
-    fn pick(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("OFD / PDF 文档", &["ofd", "pdf"])
-            .add_filter("OFD 文档", &["ofd"])
-            .add_filter("PDF 文档", &["pdf"])
-            .pick_file()
-        {
-            self.start_page = 1;
-            self.try_load(path)
+    /// 文件选择器在独立线程里阻塞，egui 主线程继续响应；否则 Wayland 合成器
+    /// 会把阻塞期间的应用标成「未响应」。
+    fn pick(&mut self, ctx: &egui::Context) {
+        if self.open_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("document-file-dialog".into())
+            .spawn(move || {
+                let path = rfd::FileDialog::new()
+                    .add_filter("OFD / PDF 文档", &["ofd", "pdf"])
+                    .add_filter("OFD 文档", &["ofd"])
+                    .add_filter("PDF 文档", &["pdf"])
+                    .pick_file();
+                let _ = tx.send(path);
+            });
+        match spawned {
+            Ok(_) => {
+                self.open_dialog = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(e) => self.error = Some(format!("无法启动文件对话框：{e}")),
+        }
+    }
+    fn poll_open_dialog(&mut self, ctx: &egui::Context) {
+        let received = self.open_dialog.as_ref().map(|dialog| dialog.try_recv());
+        match received {
+            None => {}
+            Some(Ok(Some(path))) => {
+                self.open_dialog = None;
+                self.start_page = 1;
+                self.try_load(path);
+            }
+            Some(Ok(None)) => self.open_dialog = None,
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.open_dialog = None;
+                self.error = Some("文件对话框意外关闭".into());
+            }
         }
     }
     fn goto(&mut self, page: usize) {
@@ -427,6 +508,333 @@ impl ReaderApp {
             self.scroll_target = Some(self.page);
             self.error = None;
         }
+    }
+    fn start_presentation(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &self.doc else { return };
+        if doc.pages.is_empty() {
+            return;
+        }
+        let page = self.page.min(doc.pages.len() - 1);
+        let now = ctx.input(|i| i.time);
+        self.live_page
+            .store(page, std::sync::atomic::Ordering::Relaxed);
+        self.slideshow = Some(Presentation::new(page, self.rotation, self.fullscreen, now));
+        self.fullscreen = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        ctx.request_repaint();
+    }
+    fn finish_presentation(&mut self, show: Presentation, ctx: &egui::Context) {
+        if let Some(doc) = &self.doc {
+            self.page = show.page.min(doc.pages.len().saturating_sub(1));
+        }
+        self.page_input = self.page + 1;
+        self.scroll_target = Some(self.page);
+        self.live_page
+            .store(self.page, std::sync::atomic::Ordering::Relaxed);
+        self.slideshow = None;
+        self.fullscreen = show.restore_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.request_repaint();
+    }
+    fn slide_layout(
+        &self,
+        show: &Presentation,
+        doc: &Document,
+        page: usize,
+        stage: egui::Rect,
+        pixels_per_point: f32,
+    ) -> present::Layout {
+        let area = doc.pages[page].area;
+        let (w, h) = if show.rotation % 180 == 90 {
+            (area.h, area.w)
+        } else {
+            (area.w, area.h)
+        };
+        present::layout(
+            stage,
+            Vec2::new(w, h),
+            show.fit,
+            show.rotation,
+            pixels_per_point,
+            page,
+            self.generation,
+        )
+    }
+    fn send_slide(&self, show: &mut Presentation, doc: &Arc<Document>, key: SlideKey) {
+        if show.cache.get(&key.page).is_some_and(|e| e.key == key)
+            || show.pending.get(&key.page) == Some(&key)
+        {
+            return;
+        }
+        show.pending.insert(key.page, key);
+        let _ = self.tx.send(Command::RenderSlide {
+            doc: doc.clone(),
+            key,
+        });
+    }
+    /// 当前页先出图，成功后预取前后各一页；旧请求不等。
+    fn pump_slideshow(
+        &self,
+        show: &mut Presentation,
+        doc: &Arc<Document>,
+        stage: egui::Rect,
+        pixels_per_point: f32,
+        current: &present::Layout,
+        total: usize,
+    ) {
+        let ready = show
+            .cache
+            .get(&show.page)
+            .is_some_and(|entry| entry.key == current.key);
+        if !ready {
+            self.send_slide(show, doc, current.key);
+        } else {
+            for page in [show.page + 1, show.page.saturating_sub(1)] {
+                if page >= total || page == show.page {
+                    continue;
+                }
+                let layout = self.slide_layout(show, doc, page, stage, pixels_per_point);
+                self.send_slide(show, doc, layout.key);
+            }
+        }
+        show.trim();
+    }
+    fn presentation(&mut self, ctx: &egui::Context) {
+        let Some(mut show) = self.slideshow.take() else {
+            return;
+        };
+        let Some(doc) = self.doc.clone() else {
+            self.slideshow = Some(show);
+            return;
+        };
+        let total = doc.pages.len();
+        if total == 0 {
+            self.slideshow = Some(show);
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        // 启动时窗口可能还没映射，全屏请求会被窗口系统丢掉；开头短暂重试。
+        let viewport_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if !viewport_fullscreen && now - show.opened_at < 1.5 {
+            self.fullscreen = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        let active = ctx.input(|i| {
+            !i.events.is_empty()
+                || i.pointer.delta() != Vec2::ZERO
+                || i.raw_scroll_delta != Vec2::ZERO
+        });
+        if active {
+            show.note_activity(now);
+        }
+        let mut action = present::ControlAction::None;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            action = present::ControlAction::Exit;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
+            action = present::ControlAction::ToggleFullscreen;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::S)) {
+            action = present::ControlAction::CycleFit;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            show.go(0, total);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            show.go(total - 1, total);
+        } else if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        }) {
+            show.step(1, total);
+        } else if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+        }) {
+            show.step(-1, total);
+        }
+        let wheel = ctx.input(|i| i.raw_scroll_delta.y);
+        if wheel.abs() > 20. {
+            show.step(if wheel < 0. { 1 } else { -1 }, total);
+        }
+        match action {
+            present::ControlAction::Exit => {
+                self.finish_presentation(show, ctx);
+                return;
+            }
+            present::ControlAction::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                show.note_activity(now);
+            }
+            present::ControlAction::CycleFit => show.cycle_fit(),
+            present::ControlAction::Step(delta) => {
+                show.step(delta, total);
+            }
+            present::ControlAction::None => {}
+        }
+
+        self.live_page
+            .store(show.page, std::sync::atomic::Ordering::Relaxed);
+        let pixels_per_point = ctx.pixels_per_point();
+        let mut stage_step = 0isize;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::BLACK)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let stage = ui.max_rect();
+                let layout = self.slide_layout(&show, &doc, show.page, stage, pixels_per_point);
+                self.pump_slideshow(&mut show, &doc, stage, pixels_per_point, &layout, total);
+                let response = ui.allocate_rect(stage, egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(stage, 0., Color32::BLACK);
+                let entry = show
+                    .cache
+                    .get(&show.page)
+                    .filter(|entry| entry.key == layout.key);
+                let texture = entry
+                    .and_then(|entry| entry.texture.as_ref())
+                    .or_else(|| {
+                        self.cache
+                            .get(&show.page)
+                            .and_then(|cached| cached.texture.as_ref())
+                    })
+                    .or_else(|| self.thumbnails.get(&show.page));
+                if let Some(texture) = texture {
+                    painter.image(
+                        texture.id(),
+                        layout.rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                } else if let Some(error) = entry.and_then(|entry| entry.error.as_deref()) {
+                    painter.text(
+                        layout.rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("这一页渲染失败\n{error}\n按 Esc 退出后重试"),
+                        egui::FontId::proportional(15.),
+                        Color32::from_rgb(235, 205, 205),
+                    );
+                } else {
+                    painter.text(
+                        layout.rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "正在渲染幻灯片…",
+                        egui::FontId::proportional(16.),
+                        Color32::from_gray(185),
+                    );
+                }
+                if response.clicked()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    if pos.y >= stage.bottom() - 96. {
+                        show.note_activity(now);
+                    } else if pos.x < stage.left() + stage.width() * 0.25 {
+                        stage_step = -1;
+                    } else {
+                        stage_step = 1;
+                    }
+                }
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
+                    && pos.y > stage.top() + 80.
+                    && pos.y < stage.bottom() - 96.
+                {
+                    let arrow = egui::FontId::proportional(32.);
+                    let color = Color32::from_white_alpha(205);
+                    if pos.x < stage.left() + 96. && show.page > 0 {
+                        painter.circle_filled(
+                            egui::pos2(stage.left() + 52., stage.center().y),
+                            22.,
+                            Color32::from_black_alpha(120),
+                        );
+                        painter.text(
+                            egui::pos2(stage.left() + 52., stage.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "‹",
+                            arrow.clone(),
+                            color,
+                        );
+                    }
+                    if pos.x > stage.right() - 96. && show.page + 1 < total {
+                        painter.circle_filled(
+                            egui::pos2(stage.right() - 52., stage.center().y),
+                            22.,
+                            Color32::from_black_alpha(120),
+                        );
+                        painter.text(
+                            egui::pos2(stage.right() - 52., stage.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "›",
+                            arrow,
+                            color,
+                        );
+                    }
+                }
+            });
+        if stage_step != 0 {
+            show.step(stage_step, total);
+        }
+
+        let content_bottom = ctx.content_rect().bottom();
+        let pointer_bottom = ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|p| p.y > content_bottom - 110.)
+        });
+        let controls_visible = show.controls_visible(now) || pointer_bottom;
+        let mut bar_action = present::ControlAction::None;
+        if controls_visible {
+            egui::Area::new(egui::Id::new("slideshow-controls"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, [0., -14.])
+                .show(ctx, |ui| {
+                    bar_action = present::control_bar(
+                        ui,
+                        show.page,
+                        total,
+                        show.fit,
+                        self.fullscreen,
+                        now - show.opened_at < present::HINT_SECONDS,
+                    );
+                });
+        }
+        match bar_action {
+            present::ControlAction::Exit => {
+                self.finish_presentation(show, ctx);
+                return;
+            }
+            present::ControlAction::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                show.note_activity(now);
+            }
+            present::ControlAction::CycleFit => show.cycle_fit(),
+            present::ControlAction::Step(delta) => {
+                show.step(delta, total);
+            }
+            present::ControlAction::None => {}
+        }
+
+        self.live_page
+            .store(show.page, std::sync::atomic::Ordering::Relaxed);
+        if controls_visible {
+            let hide_at = (show.last_activity + present::CONTROLS_HIDE_AFTER)
+                .max(show.opened_at + present::HINT_SECONDS);
+            let remain = hide_at - now;
+            if remain > 0. {
+                ctx.request_repaint_after(Duration::from_secs_f64(remain.min(0.5)));
+            }
+        } else {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        self.slideshow = Some(show);
     }
     fn change_tab(&mut self, tab: Tab) {
         self.sidebar_open = !(self.sidebar_open && self.tab == tab && !self.search_open);
@@ -489,6 +897,7 @@ impl ReaderApp {
                     if generation != self.generation {
                         continue;
                     }
+                    let present = std::mem::take(&mut self.present_on_load);
                     self.loading = false;
                     match result {
                         Ok(doc) => {
@@ -513,6 +922,9 @@ impl ReaderApp {
                                 )));
                             }
                             self.doc = Some(doc);
+                            if present {
+                                self.start_presentation(ctx);
+                            }
                         }
                         Err(e) => {
                             self.error = Some(e);
@@ -585,6 +997,50 @@ impl ReaderApp {
                         };
                         self.cache.insert(key.page, cache);
                         self.trim_cache();
+                    }
+                }
+                Reply::SlideRendered { result, key } => {
+                    if key.generation != self.generation {
+                        continue;
+                    }
+                    uploads += 1;
+                    let Some(show) = self.slideshow.as_mut() else {
+                        continue;
+                    };
+                    if show.pending.get(&key.page) != Some(&key) {
+                        continue;
+                    }
+                    show.pending.remove(&key.page);
+                    let entry = match result {
+                        Ok(r) => {
+                            let image = egui::ColorImage::from_rgba_premultiplied(
+                                [r.pixmap.width() as usize, r.pixmap.height() as usize],
+                                r.pixmap.data(),
+                            );
+                            present::Entry {
+                                key,
+                                texture: Some(ctx.load_texture(
+                                    format!("slide-{}-{}x{}", key.page, key.width, key.height),
+                                    image,
+                                    TextureOptions::LINEAR,
+                                )),
+                                error: None,
+                            }
+                        }
+                        Err(e) => present::Entry {
+                            key,
+                            texture: None,
+                            error: Some(e),
+                        },
+                    };
+                    show.cache.insert(key.page, entry);
+                    show.trim();
+                }
+                Reply::SlideSkipped { key } => {
+                    if let Some(show) = self.slideshow.as_mut()
+                        && show.pending.get(&key.page) == Some(&key)
+                    {
+                        show.pending.remove(&key.page);
                     }
                 }
                 Reply::Done(result) => {
@@ -1075,7 +1531,17 @@ impl ReaderApp {
                     ui.menu_button("文件", |ui| {
                         if ui.button("打开文档      Ctrl+O").clicked() {
                             ui.close();
-                            self.pick()
+                            self.pick(ui.ctx())
+                        }
+                        if ui
+                            .add_enabled(
+                                self.doc.is_some(),
+                                egui::Button::new("幻灯片播放      F5"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.start_presentation(ui.ctx())
                         }
                         if ui
                             .add_enabled(
@@ -1110,7 +1576,7 @@ impl ReaderApp {
                         }
                     });
                     if widgets::rail(ui, Icon::Open, "打开文档", false).clicked() {
-                        self.pick()
+                        self.pick(ui.ctx())
                     }
                     if widgets::rail(ui, Icon::Print, "打印", false).clicked() && !self.busy {
                         self.open_print()
@@ -1313,6 +1779,10 @@ impl ReaderApp {
                                     self.continuous = false;
                                     self.scroll_target = Some(self.page)
                                 }
+                                if widgets::tool(ui, Icon::Play, "播放", false, enabled).clicked()
+                                {
+                                    self.start_presentation(ui.ctx());
+                                }
                                 if widgets::tool(
                                     ui,
                                     Icon::Fullscreen,
@@ -1405,7 +1875,7 @@ impl ReaderApp {
                     )
                     .clicked()
                 {
-                    self.pick()
+                    self.pick(ui.ctx())
                 }
                 ui.add_space(14.);
                 ui.small(RichText::new("拖入文档，或按 Ctrl + O").color(MUTED));
@@ -1621,10 +2091,22 @@ impl eframe::App for ReaderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.dpi = ctx.pixels_per_point().clamp(0.5, 4.);
         self.poll(ctx);
+        self.poll_open_dialog(ctx);
+        if self.slideshow.is_some() {
+            self.presentation(ctx);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            self.start_presentation(ctx);
+            if self.slideshow.is_some() {
+                self.presentation(ctx);
+                return;
+            }
+        }
         self.studio_shortcuts(ctx);
         self.handle_drop(ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
-            self.pick()
+            self.pick(ctx)
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
             self.search()
@@ -1854,6 +2336,9 @@ mod tests {
             dpi: 1.,
             continuous: true,
             fullscreen: false,
+            slideshow: None,
+            present_on_load: false,
+            open_dialog: None,
             cache: BTreeMap::new(),
             pending: BTreeMap::new(),
             thumbnails: BTreeMap::new(),

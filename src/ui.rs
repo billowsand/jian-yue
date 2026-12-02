@@ -26,6 +26,7 @@ pub enum Icon {
     Check,
     Info,
     Fullscreen,
+    Play,
     Save,
 }
 pub fn icon(painter: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color32) {
@@ -176,6 +177,13 @@ pub fn icon(painter: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color3
             for (sx, sy) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
                 path(&[(sx * 4., sy * 9.), (sx * 9., sy * 9.), (sx * 9., sy * 4.)]);
             }
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![point(-6., -9.), point(9., 0.), point(-6., 9.)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Save => {
             box_at(-8., -9., 16., 18.);

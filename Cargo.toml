@@ -24,7 +24,10 @@ svgtypes = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
+# xdg-portal 的 tokio 后端要求调用方已有 Tokio reactor；egui 主线程没有，
+# 同步 pick_file() 会以 “there is no reactor running” 崩溃。使用 rfd 默认的
+# async-std 后端，文件对话框可直接在桌面主线程打开（Omarchy/Wayland 已验证）。
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
 
 hayro = "=0.4.0"
 pdf-writer = "0.14"

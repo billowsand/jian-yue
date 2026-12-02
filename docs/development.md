@@ -8,13 +8,23 @@
 - src/render.rs：字体轮廓、矢量和图像软件栅格化；页面原点/旋转/缩放。
 - src/export.rs：导出路径检查，防止通常的同路径/符号链接覆盖原件。
 - src/app.rs：eframe/egui 桌面界面、连续阅读视口、64 MiB 页面缓存与后台任务。
+- src/present.rs：全屏幻灯片播放的平铺/拉伸布局、每页位图缓存和底部控制条。
 - src/ui.rs：参考图风格的矢量图标和工具栏。
 - src/document.rs：OFD/PDF 统一模型、PDF 文字/大纲和渲染。
-- src/pdf_fonts.rs：未嵌入中文字体的阅读副本修复和兼容性提示。
+- src/pdf_fonts.rs：未嵌入中文字体的阅读副本修复和兼容性提示；修复把裸 CFF 字体标成 FontFile2 的 PDF。
 - src/fonts.rs：编译进程序的默认中文字体。
 - src/printing.rs：打印范围、打印 PDF、Windows GDI 和 Linux CUPS。
 - src/main.rs：命令行入口和桌面启动。
 - tests/core.rs：安全、解析和像素回归测试。
+
+## Arch 包
+
+```sh
+scripts/package-arch.sh            # 编译并生成 packaging/arch/jian-yue-<ver>-<rel>-x86_64.pkg.tar.zst
+scripts/package-arch.sh --install  # 再执行 pacman -U（优先 sudo，未缓存凭据时用 run0），并清理遮蔽 /usr/bin 的旧手工安装
+```
+
+`packaging/arch/PKGBUILD` 安装 `/usr/bin/jian-yue`、桌面条目、hicolor 图标、OFD MIME 与许可证；`pkgver` 由脚本从 `Cargo.toml` 同步。打包使用本机 Rust 工具链，因此 makepkg 以 `--nodeps` 跳过 `rust` 包的安装检查，运行时依赖仍写入包元数据。
 
 ## 平台目标
 
@@ -95,6 +105,10 @@ Windows 打印通过 windows-sys 调用 PrintDlgW、StartDocW、StretchDIBits、
 编辑源页面保持不可变，渲染器先绘制源页及源坐标标注，再应用永久页面旋转和阅读视图旋转。打印和转换均接收同一工作副本文档。
 
 连续阅读将累计页位置二分定位到视口，只遍历附近页面；滚动停稳前只请求缩略预览，160 ms 后请求高清。工作线程检查文档代次和当前页，跳过离屏过时任务；每帧最多上传一个回复中的纹理。该实现不承诺所有大文件/驱动达到固定 FPS。
+
+幻灯片播放（F5、工具栏“播放”或命令行 `--present`）使用独立的全屏舞台，保留当前页并预取前后各一页，最多缓存三页位图。平铺按等比缩放出图并居中，拉伸按舞台像素各向异性出图；两种模式都请求接近屏幕物理像素的位图，不靠放大已有纹理。播放期间 `Esc` 退出并恢复进入前的全屏状态，`S` 切换铺法，`F` 切换全屏。
+
+文件对话框使用 `rfd` 的 xdg-portal + async-std 后端，并在独立线程中运行。不要改回 tokio 后端或同步阻塞主线程：前者在 egui 主线程没有 Tokio reactor，点击“打开”会 panic；后者会让 Wayland 合成器把窗口标记为“未响应”。
 
 P12 密码用短期 Zeroizing 字符串传给签名任务，不写入项目。私钥只从用户选择的证书包读取；程序不嵌入测试身份。验签不能推导 CA 信任。已有签名 PDF 不进行重写签名。
 

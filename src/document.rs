@@ -273,14 +273,95 @@ impl Document {
         let scale = 96. / 72. * zoom;
         let width = (w * scale).ceil() as u32;
         let height = (h * scale).ceil() as u32;
+        let mut result = self.render_pdf_page(pdf, index, scale, scale, width, height)?;
+        if !rotation.is_multiple_of(360) {
+            result.pixmap = rotate(result.pixmap, rotation)?;
+        }
+        Ok(result)
+    }
+    /// Renders exactly `width` x `height` pixels with independent axis scales.
+    ///
+    /// Used by the slideshow's stretch mode. Rotation is applied to the finished
+    /// bitmap, so callers pass the dimensions of the rotated page.
+    pub fn render_pixels(
+        &self,
+        renderer: &mut Renderer,
+        index: usize,
+        width: u32,
+        height: u32,
+        rotation: u32,
+    ) -> Result<Rendered> {
+        ensure!(index < self.pages.len(), "页码超过文档范围");
+        ensure!(rotation.is_multiple_of(90), "旋转角度必须是 90 的倍数");
         ensure!(
             width > 0
                 && height > 0
                 && width <= 16384
                 && height <= 16384
                 && width as u64 * height as u64 <= 16_000_000,
-            "渲染尺寸超过 1600 万像素限制，请降低缩放比例"
+            "渲染尺寸超过 1600 万像素限制，请降低渲染尺寸"
         );
+        if let (Some(origin), Some(work)) = (&self.origin, &self.work) {
+            let edit = &work.pages[index];
+            // 页面永久旋转在标注之后应用，先出图的宽高要按「永久旋转 + 视图旋转」换轴。
+            let (pre_w, pre_h) = if (edit.turns * 90 + rotation) % 180 == 90 {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let mut base = origin.render_pixels(renderer, edit.source, pre_w, pre_h, 0)?;
+            crate::editing::paint_pixels(
+                renderer,
+                &mut base,
+                origin.pages[edit.source].area,
+                &edit.marks,
+                pre_w,
+                pre_h,
+            )?;
+            if edit.turns > 0 {
+                base.pixmap = rotate(base.pixmap, edit.turns * 90)?;
+            }
+            if !rotation.is_multiple_of(360) {
+                base.pixmap = rotate(base.pixmap, rotation)?;
+            }
+            return Ok(base);
+        }
+        if let Some(pdf) = &self.pdf {
+            let page = &pdf.pages()[index];
+            let (w, h) = page.render_dimensions();
+            ensure!(w > 0. && h > 0., "PDF 页面尺寸无效");
+            let (pre_w, pre_h) = if rotation % 180 == 90 {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let mut result =
+                self.render_pdf_page(pdf, index, pre_w as f32 / w, pre_h as f32 / h, pre_w, pre_h)?;
+            if !rotation.is_multiple_of(360) {
+                result.pixmap = rotate(result.pixmap, rotation)?;
+            }
+            return Ok(result);
+        }
+        renderer.render_pixels(&self.pages[index], width, height, rotation)
+    }
+    fn render_pdf_page(
+        &self,
+        pdf: &hayro::Pdf,
+        index: usize,
+        x_scale: f32,
+        y_scale: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Rendered> {
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= 16384
+                && height <= 16384
+                && width as u64 * height as u64 <= 16_000_000,
+            "渲染尺寸超过 1600 万像素限制，请降低渲染尺寸"
+        );
+        let page = &pdf.pages()[index];
         let warnings = Arc::new(Mutex::new(
             self.pdf_limitations
                 .iter()
@@ -323,8 +404,8 @@ impl Document {
                 page,
                 &settings,
                 &hayro::RenderSettings {
-                    x_scale: scale,
-                    y_scale: scale,
+                    x_scale,
+                    y_scale,
                     width: Some(width as u16),
                     height: Some(height as u16),
                 },
@@ -333,9 +414,6 @@ impl Document {
         .map_err(|_| anyhow::anyhow!("PDF 引擎无法渲染此页面，可尝试降低缩放或检查文件"))?;
         let mut pixmap = tiny_skia::Pixmap::new(width, height).context("PDF 页面内存不足")?;
         pixmap.data_mut().copy_from_slice(pixels.data_as_u8_slice());
-        if !rotation.is_multiple_of(360) {
-            pixmap = rotate(pixmap, rotation)?;
-        }
         let warnings = warnings
             .lock()
             .map(|s| s.iter().cloned().collect())

@@ -4,6 +4,15 @@ use crate::model::Issue;
 use anyhow::{Context, Result};
 use lopdf::{Dictionary, Object, Stream, dictionary};
 
+fn is_raw_cff(data: &[u8]) -> bool {
+    data.len() > 4
+        && data[0] == 1
+        && data[1] == 0
+        && data[2] >= 4
+        && (1..=4).contains(&data[3])
+        && usize::from(data[2]) <= data.len()
+}
+
 pub fn prepare(
     original: &lopdf::Document,
     bytes: &[u8],
@@ -70,7 +79,59 @@ pub fn prepare(
             });
         }
     }
-    if replacements.is_empty() {
+    // WPS 等生成器有时把裸 CFF 字体写进 /FontFile2（规范要求 TrueType）。
+    // hayro 只按 /FontFile2 走 TrueType 解析，字体会静默丢失。阅读副本里把它
+    // 改名为 /FontFile3 并标成 CIDFontType0C，原文件不变。
+    let mut raw_cff = vec![];
+    for (id, obj) in &original.objects {
+        let Ok(desc) = obj.as_dict() else { continue };
+        if desc.get(b"Type").and_then(Object::as_name).ok() != Some(b"FontDescriptor")
+            || desc.has(b"FontFile3")
+        {
+            continue;
+        }
+        let Some(stream_id) = desc
+            .get(b"FontFile2")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+        else {
+            continue;
+        };
+        let Ok(stream) = original.get_object(stream_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        if !is_raw_cff(&data) {
+            continue;
+        }
+        let name = desc
+            .get(b"FontName")
+            .and_then(Object::as_name)
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        raw_cff.push((*id, stream_id, name));
+    }
+    for (desc_id, stream_id, name) in &raw_cff {
+        if let Ok(stream) = work
+            .get_object_mut(*stream_id)
+            .and_then(Object::as_stream_mut)
+        {
+            stream.dict.set("Subtype", "CIDFontType0C");
+        }
+        if let Ok(desc) = work.get_object_mut(*desc_id).and_then(Object::as_dict_mut) {
+            desc.remove(b"FontFile2");
+            desc.set("FontFile3", Object::Reference(*stream_id));
+        }
+        issues.push(Issue {
+            severity: "info".into(),
+            clause: "PDF".into(),
+            location: format!("字体 {name}"),
+            message: "字体文件以 FontFile2 嵌入但内容为 CFF；已在内存阅读副本中按 CIDFontType0C 修正，原文件保持不变。".into(),
+        });
+    }
+    if replacements.is_empty() && raw_cff.is_empty() {
         return Ok((bytes.to_vec(), issues, limitations));
     }
     let face = ttf_parser::Face::parse(crate::fonts::DEFAULT_CJK, 0).context("内置中文字体损坏")?;
@@ -116,4 +177,42 @@ pub fn prepare(
     let mut result = vec![];
     work.save_to(&mut result)?;
     Ok((result, issues, limitations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    #[test]
+    fn detects_bare_cff_headers_only() {
+        assert!(is_raw_cff(&[1, 0, 4, 3, 0, 0]));
+        assert!(!is_raw_cff(b"OTTO...."));
+        assert!(!is_raw_cff(&[0, 1, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn retags_raw_cff_fontfile2_in_the_render_copy() {
+        let mut doc = Document::with_version("1.4");
+        let stream_id = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            vec![1, 0, 4, 3, 0, 0, 0, 0],
+        ));
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"FontDescriptor".to_vec()),
+            "FontName" => Object::Name(b"TestCFF".to_vec()),
+            "FontFile2" => Object::Reference(stream_id),
+        });
+        let (out, issues, _) = prepare(&doc, b"").unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("CIDFontType0C")));
+        let fixed = Document::load_mem(&out).unwrap();
+        let desc = fixed.get_object(desc_id).unwrap().as_dict().unwrap();
+        assert!(desc.has(b"FontFile3"));
+        assert!(!desc.has(b"FontFile2"));
+        let stream = fixed.get_object(stream_id).unwrap().as_stream().unwrap();
+        assert_eq!(
+            stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"CIDFontType0C"
+        );
+    }
 }
