@@ -133,6 +133,18 @@ assets/fonts/NotoSansSC-Regular.ttf 必须随源代码提供，include_bytes! �
 
 Hayro 0.4.0 与 lopdf 0.38 固定在 Cargo.lock 中；后续升级需重跑 PDF 内容、中文字体、旋转、打印和所有架构构建。纯 CLI 构建也包含 PDF 和打印文件生成功能。
 
+lopdf 0.38 使用 vendor/lopdf 的本地补丁（`[patch.crates-io]`）：上游对每个对象调用 `LocatedSpan::take_from` 时都会重扫已跳过的前缀来统计行号，加载大文件退化为 O(对象数 × 文件大小)。升级 lopdf 前先确认上游是否已修复，修复后删除补丁目录和 Cargo.toml 中的 `[patch.crates-io]`。
+
+## 打开性能诊断
+
+`JIANYUE_OPEN_TRACE=1` 会在 stderr 输出 PDF 打开各阶段耗时（读取与哈希、xref 重建、lopdf 解析、字体/图像修复、hayro 解析、逐页文字索引、大纲），用于定位打开慢的文档：
+
+```powershell
+$env:JIANYUE_OPEN_TRACE="1"; target\release\jian-yue.exe --inspect document.pdf > $null
+```
+
+当前打开路径的处理顺序：校验经典 xref，条目偏移错位时按对象重建（避免 hayro 退化为整文件扫描）；无字体资源的扫描件跳过全文索引；页数超过 800 或超过 128 MiB 的文档走渲染模式。
+
 Windows 打印通过 windows-sys 调用 PrintDlgW、StartDocW、StretchDIBits、EndDoc；x86 PRINTDLGW 使用上游正确的 packed ABI。Linux 通过 Command 的结构化参数调用 lpstat/lp，不构造 shell 命令，也不执行 PDF 中的动作。
 
 连续阅读使用真实 egui ScrollArea 的鼠标滚轮事件测试，覆盖跨页、页码跟随、连续/单页定位和缓存限制。静态截图仅验证显示；实体打印机任务需要设备测试。

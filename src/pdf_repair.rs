@@ -126,6 +126,182 @@ fn find_reference(dict: &[u8], key: &[u8]) -> Option<(u32, u16)> {
     None
 }
 
+/// hayro 的交叉引用解析比 lopdf 严格：任一经典 xref 条目的偏移与实际对象位置
+/// 不一致时，它会退化为逐字节扫描整份文件重建（50 MB 文件可达一分钟以上），
+/// 并可能漏掉错位对象。打开前先校验经典 xref 链，发现错位就重建。
+///
+/// 返回 `true` 表示“看起来可用或无法安全重建”（xref 流、含对象流、加密等），
+/// 此时保持原样；`false` 表示经典 xref 存在错位，可交给 [`rebuild_xref`]。
+pub fn xref_looks_valid(bytes: &[u8]) -> bool {
+    // 对象流里的对象不是行首 `N G obj`，重建会丢失它们，因此不做重建。
+    if bytes.windows(7).any(|w| w == b"/ObjStm") {
+        return true;
+    }
+    let tail_start = bytes.len().saturating_sub(1024);
+    let Some(at) = bytes[tail_start..]
+        .windows(9)
+        .rposition(|w| w == b"startxref")
+    else {
+        return false;
+    };
+    let mut pos_at = tail_start + at + 9;
+    skip_space(bytes, &mut pos_at);
+    let Some(mut pos) = parse_number(bytes, &mut pos_at, 10) else {
+        return false;
+    };
+    for _ in 0..64 {
+        let section = pos as usize;
+        if section >= bytes.len() {
+            return false;
+        }
+        if !bytes[section..].starts_with(b"xref") {
+            // xref 流形如 `N G obj`；其余情况说明 startxref 本身指错位置。
+            return looks_like_object_header(bytes, section);
+        }
+        let mut at = section + 4;
+        let Some(prev) = validate_xref_section(bytes, &mut at) else {
+            return false;
+        };
+        match prev {
+            Some(next) if next > 0 && (next as usize) < bytes.len() => pos = next,
+            // /Prev 指向文件外：xref 链本身已损坏，需要重建。
+            Some(next) if next > 0 => return false,
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// `offset` 处是否是任意间接对象头（`N G obj`），用于识别 xref 流。
+fn looks_like_object_header(bytes: &[u8], offset: usize) -> bool {
+    let mut at = offset;
+    skip_space(bytes, &mut at);
+    if parse_number(bytes, &mut at, 10).is_none() {
+        return false;
+    }
+    let before = at;
+    skip_space(bytes, &mut at);
+    if at == before || parse_number(bytes, &mut at, 5).is_none() {
+        return false;
+    }
+    let before = at;
+    skip_space(bytes, &mut at);
+    at > before && bytes[at..].starts_with(b"obj")
+}
+
+/// 校验一节经典 xref；成功返回该节的 `/Prev`（如果存在）。
+fn validate_xref_section(bytes: &[u8], at: &mut usize) -> Option<Option<u32>> {
+    loop {
+        skip_space(bytes, at);
+        if bytes[*at..].starts_with(b"trailer") {
+            break;
+        }
+        let start = parse_number(bytes, at, 10)?;
+        skip_space(bytes, at);
+        let count = parse_number(bytes, at, 10)?;
+        if count > 1_000_000 {
+            return None;
+        }
+        for index in 0..count {
+            skip_space(bytes, at);
+            let offset = parse_number(bytes, at, 10)? as usize;
+            skip_space(bytes, at);
+            let _generation = parse_number(bytes, at, 5)?;
+            skip_space(bytes, at);
+            match bytes.get(*at) {
+                Some(b'n') => {
+                    *at += 1;
+                    if !object_starts_at(bytes, offset, start.saturating_add(index)) {
+                        return None;
+                    }
+                }
+                Some(b'f') => *at += 1,
+                _ => return None,
+            }
+        }
+    }
+    let end = find_trailer_end(bytes, *at)?;
+    let dict = &bytes[*at..end];
+    *at = end;
+    Some(find_integer(dict, b"/Prev"))
+}
+
+fn find_integer(dict: &[u8], key: &[u8]) -> Option<u32> {
+    let mut from = 0;
+    while from + key.len() <= dict.len() {
+        let offset = from + dict[from..].windows(key.len()).position(|w| w == key)?;
+        let after = offset + key.len();
+        if after < dict.len() && is_space(dict[after]) {
+            let mut at = after;
+            skip_space(dict, &mut at);
+            if let Some(value) = parse_number(dict, &mut at, 10) {
+                return Some(value);
+            }
+        }
+        from = after;
+    }
+    None
+}
+
+fn find_trailer_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let start = from + bytes[from..].windows(2).position(|w| w == b"<<")?;
+    let mut depth = 0usize;
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b')' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'<' if bytes[i + 1] == b'<' => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes[i + 1] == b'>' => {
+                depth = depth.checked_sub(1)?;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// `offset` 处是否是编号为 `number` 的间接对象头。
+fn object_starts_at(bytes: &[u8], offset: usize, number: u32) -> bool {
+    if offset >= bytes.len() {
+        return false;
+    }
+    let mut at = offset;
+    skip_space(bytes, &mut at);
+    let Some(found) = parse_number(bytes, &mut at, 10) else {
+        return false;
+    };
+    if found != number {
+        return false;
+    }
+    let before = at;
+    skip_space(bytes, &mut at);
+    if at == before || parse_number(bytes, &mut at, 5).is_none() {
+        return false;
+    }
+    let before = at;
+    skip_space(bytes, &mut at);
+    at > before && bytes[at..].starts_with(b"obj")
+}
+
 /// Return a repaired copy with a freshly built classic xref table, or `None`
 /// when the file does not look like a classic-xref PDF or the rebuilt copy
 /// still fails to parse.
@@ -217,5 +393,37 @@ mod tests {
         let repaired = rebuild_xref(&broken).expect("rebuilt");
         let parsed = lopdf::Document::load_mem(&repaired).expect("repaired parses");
         assert!(!parsed.get_pages().is_empty());
+    }
+
+    #[test]
+    fn validates_healthy_xref() {
+        assert!(xref_looks_valid(include_bytes!("../samples/demo.pdf")));
+    }
+
+    #[test]
+    fn rejects_xref_with_shifted_offsets() {
+        // Inserting bytes after the header shifts every object while the stored
+        // `startxref`/entry offsets keep pointing two bytes early.
+        let original = include_bytes!("../samples/demo.pdf");
+        let eol = original
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .expect("header eol");
+        let mut shifted = original[..eol].to_vec();
+        shifted.extend_from_slice(b"\r\n%shift");
+        shifted.extend_from_slice(&original[eol..]);
+        assert!(!xref_looks_valid(&shifted));
+        let repaired = rebuild_xref(&shifted).expect("rebuilt");
+        assert!(xref_looks_valid(&repaired));
+        let parsed = lopdf::Document::load_mem(&repaired).expect("repaired parses");
+        assert!(!parsed.get_pages().is_empty());
+    }
+
+    #[test]
+    fn rejects_object_stream_documents_for_rebuilding() {
+        // 含对象流时不做重建（重建会丢掉压缩对象），因此视为“可用”。
+        let mut bytes = include_bytes!("../samples/demo.pdf").to_vec();
+        bytes.extend_from_slice(b"\n% /ObjStm\n");
+        assert!(xref_looks_valid(&bytes));
     }
 }

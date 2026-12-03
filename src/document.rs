@@ -13,6 +13,109 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Optional phase timing for diagnosing slow PDFs. Enabled by setting
+/// `JIANYUE_OPEN_TRACE=1`; output goes to stderr and the reader is unaffected.
+pub(crate) struct OpenTrace(std::time::Instant);
+impl OpenTrace {
+    pub(crate) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+    pub(crate) fn mark(&self, label: &str) {
+        if std::env::var_os("JIANYUE_OPEN_TRACE").is_some() {
+            eprintln!(
+                "[open-trace] {label}: {:.0}ms",
+                self.0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
+/// 解析结果里是否存在字体字典（含对象流中的字体）。
+fn has_font_objects(document: &lopdf::Document) -> bool {
+    document.objects.values().any(|object| {
+        object.as_dict().is_ok_and(|dict| {
+            dict.get(b"Type")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"Font")
+        })
+    })
+}
+
+/// 逐页提取文字。页数多时按页分块并行；单页失败只影响该页。
+fn extract_text_pages(
+    document: &lopdf::Document,
+    page_count: usize,
+) -> (Vec<String>, Vec<(usize, String)>) {
+    let mut texts = vec![String::new(); page_count];
+    let mut errors = vec![];
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    if page_count < 32 || threads == 1 {
+        for (index, slot) in texts.iter_mut().enumerate() {
+            match extract_text_page(document, index) {
+                Ok(text) => *slot = text,
+                Err(message) => errors.push((index, message)),
+            }
+        }
+        return (texts, errors);
+    }
+    let chunk = page_count.div_ceil(threads);
+    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let start = thread * chunk;
+                let end = ((thread + 1) * chunk).min(page_count);
+                scope.spawn(move || {
+                    (start..end)
+                        .map(|index| (index, extract_text_page(document, index)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .flatten()
+            .collect()
+    });
+    for (index, result) in results {
+        match result {
+            Ok(text) => texts[index] = text,
+            Err(message) => errors.push((index, message)),
+        }
+    }
+    (texts, errors)
+}
+
+fn extract_text_page(document: &lopdf::Document, index: usize) -> Result<String, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        document.extract_text(&[(index + 1) as u32])
+    })) {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(error)) => Err(format!("文字提取失败，仍可阅读页面: {error}")),
+        Err(_) => Err("文字提取异常，仍可阅读页面".into()),
+    }
+}
+
+/// 简单子串查找：比 `windows(n).any()` 少一层闭包，用来判断 PDF 是否含字体资源。
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = needle[0];
+    let mut at = 0;
+    while let Some(offset) = haystack[at..].iter().position(|b| *b == first) {
+        let start = at + offset;
+        if haystack[start..].starts_with(needle) {
+            return true;
+        }
+        at = start + 1;
+    }
+    false
+}
+
 pub struct Document {
     model: OfdDocument,
     pdf: Option<hayro::Pdf>,
@@ -83,19 +186,35 @@ impl Document {
             bytes.len() <= 128 * 1024 * 1024,
             "PDF 文件超过 128 MiB 限制"
         );
+        let trace = OpenTrace::start();
         let source_hash = hex::encode(sha2::Sha256::digest(&bytes));
+        trace.mark("read+hash");
+        // 交叉引用错位的经典 xref 会让 hayro 退化为整文件扫描（大文件可达数分钟），
+        // 也可能漏掉对象；先校验并在必要时重建，两侧解析器都使用重建后的副本。
+        let mut xref_rebuilt = false;
+        let bytes = if crate::pdf_repair::xref_looks_valid(&bytes) {
+            bytes
+        } else if let Some(repaired) = crate::pdf_repair::rebuild_xref(&bytes) {
+            trace.mark("xref rebuild");
+            xref_rebuilt = true;
+            repaired
+        } else {
+            bytes
+        };
         // Huge page counts are not useful with the eager text index anyway;
         // skip lopdf entirely and open them through the renderer.
         if bytes.len() > 8 * 1024 * 1024
             && let Ok(pdf) = hayro::Pdf::new(Arc::new(bytes.clone()))
             && pdf.pages().len() > 800
         {
+            trace.mark("large-doc renderer probe");
             let version = if bytes.starts_with(b"%PDF-") && bytes.len() >= 8 {
                 String::from_utf8_lossy(&bytes[5..8]).trim().to_string()
             } else {
                 String::new()
             };
             let mut doc = Self::pdf_from_hayro(pdf, version, source_hash, false)?;
+            trace.mark("renderer-only open");
             doc.model.issues.push(Issue {
                 severity: "warning".into(),
                 clause: "PDF".into(),
@@ -115,7 +234,8 @@ impl Document {
                 (parsed, Some(repaired))
             }
         };
-        let rebuilt_xref = repaired.is_some();
+        let rebuilt_xref = xref_rebuilt || repaired.is_some();
+        trace.mark("lopdf load");
         let encrypted = parsed.trailer.has(b"Encrypt");
         // 空打开密码的加密 PDF（以及 lopdf 只能读出空壳的 PDF）仍可由
         // Hayro 解密/渲染；此时退回只渲染模式，避免整份文档直接打不开。
@@ -125,28 +245,39 @@ impl Document {
         let base_bytes = repaired.as_deref().unwrap_or(&bytes);
         let (render_bytes, font_issues, pdf_limitations, text_repaired) =
             crate::pdf_fonts::prepare(&parsed, base_bytes)?;
+        trace.mark("font/image prepare");
         let text_document = if text_repaired {
             lopdf::Document::load_mem(&render_bytes).ok()
         } else {
             None
         };
+        trace.mark("text document reload");
         let pdf = hayro::Pdf::new(Arc::new(render_bytes))
             .map_err(|e| anyhow::anyhow!("PDF 解析失败: {e:?}"))?;
+        trace.mark("hayro parse");
         let page_count = pdf.pages().len();
+        trace.mark("page count");
         ensure!(
             page_count > 0 && page_count <= 20_000,
             "PDF 页面数量无效或超过 20000 页"
         );
-        let extract_text = page_count <= 800;
+        // 字体字典常在压缩对象流里，原始字节里看不到 `/Font`；以解析出的对象为准，
+        // 再用原始字节兜底（直接写在页面资源里的字体字典）。
+        let has_fonts = has_font_objects(&parsed) || contains_bytes(base_bytes, b"/Font");
+        let extract_text = page_count <= 800 && has_fonts;
         let mut issues = font_issues;
         if !extract_text {
             issues.push(Issue {
                 severity: "warning".into(),
                 clause: "PDF".into(),
                 location: "文档".into(),
-                message:
+                message: if page_count > 800 {
                     "PDF 页数超过 800，已跳过全文文字索引以加快打开；搜索和全文文字导出不可用。"
-                        .into(),
+                        .into()
+                } else {
+                    "PDF 未包含字体资源（通常是扫描件，没有文字层）；已跳过全文索引以加快打开，搜索不可用。"
+                        .into()
+                },
             });
         }
         let info = parsed
@@ -173,43 +304,30 @@ impl Document {
         };
         let mut pages = vec![];
         let text_source = text_document.as_ref().unwrap_or(&parsed);
+        trace.mark("page loop start");
+        // 文字索引是打开大文档的主要成本，逐页互不依赖，按页并行提取。
+        let (texts, text_errors) = if extract_text {
+            extract_text_pages(text_source, page_count)
+        } else {
+            (vec![String::new(); page_count], vec![])
+        };
+        for (i, message) in &text_errors {
+            if issues.len() < 100 {
+                issues.push(Issue {
+                    severity: "warning".into(),
+                    clause: "PDF".into(),
+                    location: format!("第 {} 页", i + 1),
+                    message: message.clone(),
+                });
+            }
+        }
+        trace.mark("text extraction");
         for (i, p) in pdf.pages().iter().enumerate() {
             let (w, h) = p.render_dimensions();
             ensure!(
                 w.is_finite() && h.is_finite() && w > 0. && h > 0. && w <= 56000. && h <= 56000.,
                 "PDF 页面尺寸无效或过大"
             );
-            let text = if !extract_text {
-                String::new()
-            } else {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    text_source.extract_text(&[(i + 1) as u32])
-                })) {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        if issues.len() < 100 {
-                            issues.push(Issue {
-                                severity: "warning".into(),
-                                clause: "PDF".into(),
-                                location: format!("第 {} 页", i + 1),
-                                message: format!("文字提取失败，仍可阅读页面: {e}"),
-                            });
-                        }
-                        String::new()
-                    }
-                    Err(_) => {
-                        if issues.len() < 100 {
-                            issues.push(Issue {
-                                severity: "warning".into(),
-                                clause: "PDF".into(),
-                                location: format!("第 {} 页", i + 1),
-                                message: "文字提取异常，仍可阅读页面".into(),
-                            });
-                        }
-                        String::new()
-                    }
-                }
-            };
             pages.push(Page {
                 id: (i + 1).to_string(),
                 area: Rect {
@@ -220,12 +338,13 @@ impl Document {
                 },
                 objects: vec![],
                 resources: Resources::default(),
-                text,
+                text: texts.get(i).cloned().unwrap_or_default(),
             });
         }
         let toc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parsed.get_toc()))
             .ok()
             .and_then(|result| result.ok());
+        trace.mark("outline");
         let outlines = toc
             .map(|toc| {
                 toc.toc

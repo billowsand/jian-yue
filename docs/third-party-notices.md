@@ -4,6 +4,7 @@
 
 - 默认中文字体 Noto Sans SC 来自 Google Fonts 官方 google/fonts 仓库，使用 SIL Open Font License 1.1。静态字重处理和来源记录在 assets/fonts/README.md，许可位于 assets/fonts/OFL.txt；发布包包含 licenses/NotoSansSC-OFL.txt 和对应说明。
 - PDF 栅格化使用 Hayro（Apache-2.0）及其组件；PDF 标准字体包含其随库分发的 Foxit 字体，按上游附带许可保留。PDF 结构解析使用 lopdf，打印文件生成使用 pdf-writer。JBIG2 扫描图解码使用 hayro-jbig2（Apache-2.0 / MIT）。
+- lopdf 0.38.0 以本地补丁版放在 vendor/lopdf（MIT，版权归上游作者），仅修正逐对象解析的二次复杂度问题，改动与维护说明见 vendor/lopdf/PATCHES.md。
 - eframe/egui 内置字体遵守对应 Ubuntu Font License、SIL Open Font License、Hack 和 Emoji Icon Font 许可证。
 - 子菜单图标使用 [Phosphor Icons](https://phosphoricons.com/)（MIT），通过 egui-phosphor（MIT OR Apache-2.0）嵌入；图标字体随程序编译，不联网加载。
 - OFD 容器/XML/渲染依赖 zip、roxmltree、tiny-skia、ttf-parser、fontdb、image、svgtypes、serde 等项目。

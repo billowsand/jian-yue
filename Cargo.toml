@@ -35,7 +35,8 @@ rfd = { version = "0.15", optional = true, default-features = false, features = 
 hayro = "=0.4.0"
 hayro-jbig2 = { version = "0.3.0", default-features = false, features = ["std"] }
 pdf-writer = "0.14"
-lopdf = {version="0.38", default-features=false}
+# rayon：并行解析 xref 中的对象，大文件（数万对象）打开明显加快。
+lopdf = {version="0.38", default-features=false, features=["rayon"]}
 flate2 = "1.1"
 tempfile = "3.23"
 
@@ -64,3 +65,8 @@ codegen-units = 1
 [[bin]]
 name = "jian-yue"
 path = "src/main.rs"
+
+# 本地补丁：lopdf 0.38 逐对象解析时的 O(对象数×文件大小) 行列号扫描，
+# 见 vendor/lopdf/PATCHES.md。升级 lopdf 前先确认上游是否已修复。
+[patch.crates-io]
+lopdf = { path = "vendor/lopdf" }

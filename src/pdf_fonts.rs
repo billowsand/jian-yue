@@ -855,7 +855,9 @@ fn repair_tiny_soft_mask_images(work: &mut lopdf::Document, original: &lopdf::Do
 }
 
 pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> {
+    let trace = crate::document::OpenTrace::start();
     let mut work = original.clone();
+    trace.mark("prepare clone");
     let mut issues = vec![];
     let mut limitations = vec![];
     let mut replacements = vec![];
@@ -953,6 +955,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
     // WPS 等生成器有时把裸 CFF 字体写进 /FontFile2（规范要求 TrueType）。
     // hayro 只按 /FontFile2 走 TrueType 解析，字体会静默丢失。阅读副本里把它
     // 改名为 /FontFile3 并标成 CIDFontType0C，原文件不变。
+    trace.mark("font scan");
     let mut raw_cff = vec![];
     for (id, obj) in &original.objects {
         let Ok(desc) = obj.as_dict() else { continue };
@@ -1003,6 +1006,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
         });
     }
     let repaired_images = repair_tiny_soft_mask_images(&mut work, original);
+    trace.mark("soft-mask images");
     if repaired_images > 0 {
         issues.push(Issue {
             severity: "info".into(),
@@ -1014,6 +1018,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
         });
     }
     let (jbig2_count, jbig2_pixels) = jbig2_stats(original);
+    trace.mark("jbig2 stats");
     let (repaired_jbig2, failed_jbig2, _skipped_jbig2) = if jbig2_count > 50
         || jbig2_pixels > 64_000_000
     {
@@ -1030,6 +1035,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
         let (repaired, failed) = repair_jbig2_images(&mut work, original);
         (repaired, failed, 0)
     };
+    trace.mark("jbig2 decode");
     if repaired_jbig2 > 0 {
         issues.push(Issue {
             severity: "info".into(),
@@ -1051,6 +1057,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
         });
     }
     let sanitized_tounicode = sanitize_identity_tounicode(&mut work, original);
+    trace.mark("tounicode sanitize");
     if sanitized_tounicode > 0 {
         issues.push(Issue {
             severity: "info".into(),
@@ -1224,6 +1231,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
     }
     let mut result = vec![];
     work.save_to(&mut result)?;
+    trace.mark("prepare save");
     Ok((result, issues, limitations, text_repaired))
 }
 
