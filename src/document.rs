@@ -102,8 +102,13 @@ impl Document {
             return Self::pdf_renderer_only(bytes, source_hash, encrypted);
         }
         let base_bytes = repaired.as_deref().unwrap_or(&bytes);
-        let (render_bytes, font_issues, pdf_limitations) =
+        let (render_bytes, font_issues, pdf_limitations, text_repaired) =
             crate::pdf_fonts::prepare(&parsed, base_bytes)?;
+        let text_document = if text_repaired {
+            lopdf::Document::load_mem(&render_bytes).ok()
+        } else {
+            None
+        };
         let pdf = hayro::Pdf::new(Arc::new(render_bytes))
             .map_err(|e| anyhow::anyhow!("PDF 解析失败: {e:?}"))?;
         ensure!(
@@ -134,13 +139,14 @@ impl Document {
             version: parsed.version.clone(),
         };
         let mut pages = vec![];
+        let text_source = text_document.as_ref().unwrap_or(&parsed);
         for (i, p) in pdf.pages().iter().enumerate() {
             let (w, h) = p.render_dimensions();
             ensure!(
                 w.is_finite() && h.is_finite() && w > 0. && h > 0. && w <= 56000. && h <= 56000.,
                 "PDF 页面尺寸无效或过大"
             );
-            let text = match parsed.extract_text(&[(i + 1) as u32]) {
+            let text = match text_source.extract_text(&[(i + 1) as u32]) {
                 Ok(s) => s,
                 Err(e) => {
                     if issues.len() < 100 {

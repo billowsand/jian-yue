@@ -2497,6 +2497,7 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "embed-resource",
+ "encoding_rs",
  "flate2",
  "fontdb",
  "hayro",

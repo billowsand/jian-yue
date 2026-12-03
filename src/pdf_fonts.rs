@@ -4,7 +4,10 @@
 use crate::model::Issue;
 use anyhow::{Context, Result};
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
+use std::collections::BTreeSet;
 use std::io::Write;
+
+pub type PreparedPdf = (Vec<u8>, Vec<Issue>, Vec<String>, bool);
 
 fn is_raw_cff(data: &[u8]) -> bool {
     data.len() > 4
@@ -13,6 +16,149 @@ fn is_raw_cff(data: &[u8]) -> bool {
         && data[2] >= 4
         && (1..=4).contains(&data[3])
         && usize::from(data[2]) <= data.len()
+}
+
+/// Decode one GBK-EUC code (1-byte ASCII or 2-byte GBK) to Unicode.
+fn gbk_unicode(code: u32) -> Option<char> {
+    if code <= 0x7F {
+        return char::from_u32(code);
+    }
+    if !(0x8140..=0xFEFE).contains(&code) {
+        return None;
+    }
+    let bytes = [(code >> 8) as u8, (code & 0xFF) as u8];
+    let (text, had_errors) = encoding_rs::GBK.decode_without_bom_handling(&bytes);
+    if had_errors {
+        return None;
+    }
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+fn collect_string_codes(bytes: &[u8], codes: &mut BTreeSet<u32>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte < 0x80 {
+            codes.insert(u32::from(byte));
+            i += 1;
+        } else if i + 1 < bytes.len() && byte >= 0x81 {
+            codes.insert((u32::from(byte) << 8) | u32::from(bytes[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_object_codes(object: &Object, codes: &mut BTreeSet<u32>) {
+    match object {
+        Object::String(bytes, _) => collect_string_codes(bytes, codes),
+        Object::Array(array) => {
+            for item in array {
+                collect_object_codes(item, codes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect the character codes that actually occur in text-showing operators
+/// and Form XObjects. The ToUnicode map only needs those codes; a full GBK map
+/// makes lopdf re-parse tens of thousands of entries for every page/font.
+fn collect_used_codes(doc: &lopdf::Document) -> Option<BTreeSet<u32>> {
+    let mut codes = BTreeSet::new();
+    let mut scan = |data: &[u8]| {
+        let Ok(content) = lopdf::content::Content::decode(data) else {
+            return;
+        };
+        for operation in content.operations {
+            if !matches!(operation.operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+                continue;
+            }
+            for operand in &operation.operands {
+                collect_object_codes(operand, &mut codes);
+            }
+        }
+    };
+    for page in doc.get_pages().values() {
+        if let Ok(data) = doc.get_page_content(*page) {
+            scan(&data);
+        }
+    }
+    for object in doc.objects.values() {
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+            continue;
+        }
+        if let Ok(data) = stream.decompressed_content() {
+            scan(&data);
+        }
+    }
+    (!codes.is_empty() && codes.len() <= 20_000).then_some(codes)
+}
+
+fn gbk_cmap_program() -> String {
+    "/CIDInit /ProcSet findresource begin\n\
+     12 dict begin\n\
+     begincmap\n\
+     /CMapName /JianYue-GBK-H def\n\
+     /CMapType 2 def\n\
+     2 begincodespacerange\n\
+     <00> <7F>\n\
+     <8140> <FEFE>\n\
+     endcodespacerange\n\
+     1 begincidrange\n\
+     <00> <7F> 0\n\
+     endcidrange\n\
+     1 begincidrange\n\
+     <8140> <FEFE> 33088\n\
+     endcidrange\n\
+     endcmap\n\
+     CMapName currentdict /CMap defineresource pop\n\
+     end\n\
+     end\n"
+        .to_string()
+}
+
+fn gbk_to_unicode_program(entries: &[(u32, char)]) -> String {
+    let mut program = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         2 begincodespacerange\n\
+         <00> <7F>\n\
+         <8140> <FEFE>\n\
+         endcodespacerange\n",
+    );
+    for chunk in entries.chunks(100) {
+        program.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (code, ch) in chunk {
+            let source = if *code <= 0x7F {
+                format!("<{code:02X}>")
+            } else {
+                format!("<{code:04X}>")
+            };
+            let mut utf16 = [0u16; 2];
+            let units = ch.encode_utf16(&mut utf16);
+            let target = units
+                .iter()
+                .map(|unit| format!("{unit:04X}"))
+                .collect::<String>();
+            program.push_str(&format!("{source} <{target}>\n"));
+        }
+        program.push_str("endbfchar\n");
+    }
+    program.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    program
 }
 
 fn supports_image_expansion(doc: &lopdf::Document, stream: &Stream) -> bool {
@@ -32,7 +178,7 @@ fn supports_image_expansion(doc: &lopdf::Document, stream: &Stream) -> bool {
             Some(Object::Name(name)) => supported(name),
             Some(Object::Array(filters)) => filters
                 .iter()
-                .all(|filter| filter.as_name().ok().is_some_and(|name| supported(name))),
+                .all(|filter| filter.as_name().ok().is_some_and(supported)),
             _ => false,
         },
     }
@@ -260,14 +406,12 @@ fn repair_tiny_soft_mask_images(work: &mut lopdf::Document, original: &lopdf::Do
     repaired
 }
 
-pub fn prepare(
-    original: &lopdf::Document,
-    bytes: &[u8],
-) -> Result<(Vec<u8>, Vec<Issue>, Vec<String>)> {
+pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> {
     let mut work = original.clone();
     let mut issues = vec![];
     let mut limitations = vec![];
     let mut replacements = vec![];
+    let mut gbk_replacements = vec![];
     for (id, obj) in &original.objects {
         let Ok(font) = obj.as_dict() else { continue };
         if font.get(b"Type").and_then(Object::as_name).ok() != Some(b"Font") {
@@ -312,6 +456,9 @@ pub fn prepare(
         if matches!(encoding, b"UniGB-UCS2-H" | b"UniGB-UTF16-H") {
             replacements.push((*id, font.clone(), desc.clone()));
             issues.push(Issue{severity:"info".into(),clause:"PDF".into(),location:format!("字体 {name}"),message:"未嵌入中文字体；在内存中的阅读副本使用内置 Noto Sans SC 替代，原文件保持不变。替代字体的字形可能与原字体不同。".into()});
+        } else if matches!(encoding, b"GBK-EUC-H") {
+            gbk_replacements.push((*id, font.clone()));
+            issues.push(Issue{severity:"info".into(),clause:"PDF".into(),location:format!("字体 {name}"),message:"未嵌入中文字体，编码 GBK-EUC-H；在内存中的阅读副本按 GBK 映射使用内置 Noto Sans SC 替代，原文件保持不变。".into()});
         } else {
             let msg = format!(
                 "PDF 字体 {name} 未嵌入，编码 {} 暂不支持替代，相关文字可能缺失",
@@ -389,56 +536,125 @@ pub fn prepare(
             ),
         });
     }
-    if replacements.is_empty() && raw_cff.is_empty() && repaired_images == 0 {
-        return Ok((bytes.to_vec(), issues, limitations));
+    if replacements.is_empty()
+        && gbk_replacements.is_empty()
+        && raw_cff.is_empty()
+        && repaired_images == 0
+    {
+        return Ok((bytes.to_vec(), issues, limitations, false));
     }
-    if !replacements.is_empty() {
+    let text_repaired = !gbk_replacements.is_empty();
+    let used_codes = if gbk_replacements.is_empty() {
+        None
+    } else {
+        collect_used_codes(original)
+    };
+    if !replacements.is_empty() || !gbk_replacements.is_empty() {
         let face =
             ttf_parser::Face::parse(crate::fonts::DEFAULT_CJK, 0).context("内置中文字体损坏")?;
-        let mut mapping = vec![0u8; 65536 * 2];
-        let mut widths: Vec<Object> = vec![];
-        for value in 0..=65535u32 {
-            if let Some(glyph) = char::from_u32(value).and_then(|c| face.glyph_index(c)) {
-                let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as i64
-                    * 1000
-                    / face.units_per_em() as i64;
-                if width != 1000 {
-                    widths.push(Object::Integer(value as i64));
-                    widths.push(Object::Array(vec![Object::Integer(width)]));
-                }
-                mapping[value as usize * 2..value as usize * 2 + 2]
-                    .copy_from_slice(&glyph.0.to_be_bytes());
-            }
-        }
         let font_file = work.add_object(Stream::new(
             dictionary! {"Length1"=>crate::fonts::DEFAULT_CJK.len()as i64},
             crate::fonts::DEFAULT_CJK.to_vec(),
         ));
-        let gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
         let descriptor=work.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>"NotoSansSC-Regular","Flags"=>4,"FontBBox"=>vec![Object::Integer(-1000),Object::Integer(-1000),Object::Integer(2000),Object::Integer(2000)],"ItalicAngle"=>0,"Ascent"=>1160,"Descent"=>-288,"CapHeight"=>733,"StemV"=>80,"FontFile2"=>font_file});
-        for (id, mut font, mut desc) in replacements {
-            desc.set("Type", "Font");
-            desc.set("Subtype", "CIDFontType2");
-            desc.set("BaseFont", "NotoSansSC-Regular");
-            desc.set("CIDSystemInfo",dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0});
-            desc.set("FontDescriptor", descriptor);
-            desc.set("CIDToGIDMap", gid_map);
-            // In a UniGB-UCS2/UTF16 PDF content codes are BMP Unicode; remapping the
-            // render copy to Identity-H lets the explicit CIDToGIDMap select glyphs.
-            // Original W tables are keyed by Adobe-GB1 CID and must not be reused.
-            desc.remove(b"W");
-            desc.remove(b"W2");
-            desc.set("DW", 1000);
-            desc.set("W", Object::Array(widths.clone()));
-            let desc_id = work.add_object(desc);
-            font.set("DescendantFonts", vec![Object::Reference(desc_id)]);
-            font.set("Encoding", "Identity-H");
-            work.objects.insert(id, Object::Dictionary(font));
+        if !replacements.is_empty() {
+            let mut mapping = vec![0u8; 65536 * 2];
+            let mut widths: Vec<Object> = vec![];
+            for value in 0..=65535u32 {
+                if let Some(glyph) = char::from_u32(value).and_then(|c| face.glyph_index(c)) {
+                    let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as i64
+                        * 1000
+                        / face.units_per_em() as i64;
+                    if width != 1000 {
+                        widths.push(Object::Integer(value as i64));
+                        widths.push(Object::Array(vec![Object::Integer(width)]));
+                    }
+                    mapping[value as usize * 2..value as usize * 2 + 2]
+                        .copy_from_slice(&glyph.0.to_be_bytes());
+                }
+            }
+            let gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
+            for (id, mut font, mut desc) in replacements {
+                desc.set("Type", "Font");
+                desc.set("Subtype", "CIDFontType2");
+                desc.set("BaseFont", "NotoSansSC-Regular");
+                desc.set("CIDSystemInfo",dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0});
+                desc.set("FontDescriptor", descriptor);
+                desc.set("CIDToGIDMap", gid_map);
+                // In a UniGB-UCS2/UTF16 PDF content codes are BMP Unicode; remapping the
+                // render copy to Identity-H lets the explicit CIDToGIDMap select glyphs.
+                // Original W tables are keyed by Adobe-GB1 CID and must not be reused.
+                desc.remove(b"W");
+                desc.remove(b"W2");
+                desc.set("DW", 1000);
+                desc.set("W", Object::Array(widths.clone()));
+                let desc_id = work.add_object(desc);
+                font.set("DescendantFonts", vec![Object::Reference(desc_id)]);
+                font.set("Encoding", "Identity-H");
+                work.objects.insert(id, Object::Dictionary(font));
+            }
+        }
+        if !gbk_replacements.is_empty() {
+            // GBK-EUC-H uses 1-byte ASCII and 2-byte GBK codes. Keep the content
+            // codes unchanged: a custom CMap maps each code to the same CID, and
+            // CIDToGIDMap/W translate those CIDs to Noto glyphs and widths.
+            let mut mapping = vec![0u8; 65536 * 2];
+            let mut widths: Vec<Object> = vec![];
+            let mut unicode: Vec<(u32, char)> = vec![];
+            for code in 1..=0xFFFFu32 {
+                let Some(ch) = gbk_unicode(code) else {
+                    continue;
+                };
+                if code <= 0x7E
+                    || used_codes
+                        .as_ref()
+                        .is_none_or(|codes| codes.contains(&code))
+                {
+                    unicode.push((code, ch));
+                }
+                if let Some(glyph) = face.glyph_index(ch) {
+                    let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as i64
+                        * 1000
+                        / face.units_per_em() as i64;
+                    if width != 1000 {
+                        widths.push(Object::Integer(code as i64));
+                        widths.push(Object::Array(vec![Object::Integer(width)]));
+                    }
+                    mapping[code as usize * 2..code as usize * 2 + 2]
+                        .copy_from_slice(&glyph.0.to_be_bytes());
+                }
+            }
+            let gbk_gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
+            let gbk_encoding = work.add_object(Stream::new(
+                dictionary! {"Type"=>"CMap","CMapName"=>"JianYue-GBK-H"},
+                gbk_cmap_program().into_bytes(),
+            ));
+            let gbk_to_unicode = work.add_object(Stream::new(
+                Dictionary::new(),
+                gbk_to_unicode_program(&unicode).into_bytes(),
+            ));
+            let gbk_desc = work.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "CIDFontType2",
+                "BaseFont" => "NotoSansSC-Regular",
+                "CIDSystemInfo" => dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+                "FontDescriptor" => descriptor,
+                "CIDToGIDMap" => gbk_gid_map,
+                "DW" => 1000,
+                "W" => Object::Array(widths),
+            });
+            for (id, mut font) in gbk_replacements {
+                font.set("BaseFont", "NotoSansSC-Regular");
+                font.set("Encoding", Object::Reference(gbk_encoding));
+                font.set("DescendantFonts", vec![Object::Reference(gbk_desc)]);
+                font.set("ToUnicode", Object::Reference(gbk_to_unicode));
+                work.objects.insert(id, Object::Dictionary(font));
+            }
         }
     }
     let mut result = vec![];
     work.save_to(&mut result)?;
-    Ok((result, issues, limitations))
+    Ok((result, issues, limitations, text_repaired))
 }
 
 #[cfg(test)]
@@ -465,7 +681,7 @@ mod tests {
             "FontName" => Object::Name(b"TestCFF".to_vec()),
             "FontFile2" => Object::Reference(stream_id),
         });
-        let (out, issues, _) = prepare(&doc, b"").unwrap();
+        let (out, issues, _, _) = prepare(&doc, b"").unwrap();
         assert!(issues.iter().any(|i| i.message.contains("CIDFontType0C")));
         let fixed = Document::load_mem(&out).unwrap();
         let desc = fixed.get_object(desc_id).unwrap().as_dict().unwrap();
@@ -476,6 +692,66 @@ mod tests {
             stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
             b"CIDFontType0C"
         );
+    }
+
+    #[test]
+    fn replaces_unembedded_gbk_font_and_keeps_text_extractable() {
+        let mut doc = Document::with_version("1.4");
+        let content = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td <B0A1> Tj ET".to_vec(),
+        ));
+        let fd = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "EU-BZ",
+            "Flags" => 4,
+        });
+        let desc = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "EU-BZ",
+            "FontDescriptor" => Object::Reference(fd),
+        });
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "EU-BZ",
+            "Encoding" => "GBK-EUC-H",
+            "DescendantFonts" => vec![Object::Reference(desc)],
+        });
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(595),
+                Object::Integer(842),
+            ]),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font) },
+            },
+            "Contents" => Object::Reference(content),
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1i64,
+        });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        let (out, issues, _, text_repaired) = prepare(&doc, b"").unwrap();
+        assert!(text_repaired);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("GBK-EUC-H"))
+        );
+        let fixed = Document::load_mem(&out).unwrap();
+        assert_eq!(fixed.extract_text(&[1]).unwrap().trim(), "啊");
     }
 
     #[test]
@@ -509,7 +785,7 @@ mod tests {
             },
             vec![0b0100_0000, 0b1000_0000],
         ));
-        let (out, issues, _) = prepare(&doc, b"").unwrap();
+        let (out, issues, _, _) = prepare(&doc, b"").unwrap();
         assert!(issues.iter().any(|i| i.message.contains("软遮罩")));
         // 原文件对象保持不变。
         let original = doc.get_object(image_id).unwrap().as_stream().unwrap();

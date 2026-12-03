@@ -7,6 +7,7 @@
 - eframe/egui 内置字体遵守对应 Ubuntu Font License、SIL Open Font License、Hack 和 Emoji Icon Font 许可证。
 - 子菜单图标使用 [Phosphor Icons](https://phosphoricons.com/)（MIT），通过 egui-phosphor（MIT OR Apache-2.0）嵌入；图标字体随程序编译，不联网加载。
 - OFD 容器/XML/渲染依赖 zip、roxmltree、tiny-skia、ttf-parser、fontdb、image、svgtypes、serde 等项目。
+- PDF GBK-EUC 文字映射使用 encoding_rs（Apache-2.0 / MIT）。
 - samples/demo.ofd 中嵌入 Ubuntu-Light.ttf，附有 samples/licenses/Ubuntu-font-license.txt。
 - Windows ARM64 GNU/LLVM 包包含匹配架构的 libunwind.dll 和 licenses/LLVM-LICENSE.txt。
 - Rust 标准库为 MIT/Apache-2.0，并附带其第三方许可汇总。
