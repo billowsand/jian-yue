@@ -12,6 +12,7 @@
 - src/ui.rs：参考图风格的矢量图标和工具栏。
 - src/document.rs：OFD/PDF 统一模型、PDF 文字/大纲和渲染。
 - src/pdf_fonts.rs：阅读副本的字形与图像修复（未嵌入中文字体、标成 FontFile2 的裸 CFF、低分辨率底图叠加高分辨率软遮罩）和兼容性提示。
+- src/pdf_repair.rs：解析失败时按对象重建不规范的经典交叉引用表（如 CNKI / ReaderEx 导出），只改内存解析副本。
 - src/fonts.rs：编译进程序的默认中文字体。
 - src/printing.rs：打印范围、打印 PDF、Windows GDI 和 Linux CUPS。
 - src/main.rs：命令行入口和桌面启动。

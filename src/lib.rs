@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod model;
 pub mod parser;
 mod pdf_fonts;
+mod pdf_repair;
 pub mod printing;
 pub mod render;
 pub mod signing;

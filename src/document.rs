@@ -84,13 +84,22 @@ impl Document {
             "PDF 文件超过 128 MiB 限制"
         );
         let source_hash = hex::encode(sha2::Sha256::digest(&bytes));
-        let parsed = lopdf::Document::load_mem(&bytes).context("PDF 文件损坏或格式不支持")?;
+        let (parsed, base_bytes, rebuilt_xref) = match lopdf::Document::load_mem(&bytes) {
+            Ok(parsed) => (parsed, bytes, false),
+            Err(first_error) => {
+                let repaired = crate::pdf_repair::rebuild_xref(&bytes)
+                    .ok_or_else(|| anyhow::anyhow!("PDF 文件损坏或格式不支持: {first_error}"))?;
+                let parsed = lopdf::Document::load_mem(&repaired)
+                    .map_err(|e| anyhow::anyhow!("PDF 文件损坏或格式不支持: {e}"))?;
+                (parsed, repaired, true)
+            }
+        };
         ensure!(
             !parsed.trailer.has(b"Encrypt"),
             "暂不支持加密或密码保护的 PDF，请先保存为未加密文件"
         );
         let (render_bytes, font_issues, pdf_limitations) =
-            crate::pdf_fonts::prepare(&parsed, &bytes)?;
+            crate::pdf_fonts::prepare(&parsed, &base_bytes)?;
         let pdf = hayro::Pdf::new(Arc::new(render_bytes))
             .map_err(|e| anyhow::anyhow!("PDF 解析失败: {e:?}"))?;
         ensure!(
@@ -168,6 +177,14 @@ impl Document {
             })
             .unwrap_or_default();
         issues.push(Issue{severity:"info".into(),clause:"PDF".into(),location:"文档".into(),message:"本地只读显示；不执行 JavaScript、外部动作或表单脚本，未验证数字签名。交互表单、PDF 附件及部分高级渲染特性暂不支持。".into()});
+        if rebuilt_xref {
+            issues.push(Issue {
+                severity: "info".into(),
+                clause: "PDF".into(),
+                location: "文档".into(),
+                message: "PDF 交叉引用表不规范（如 CNKI ReaderEx 导出）；已按对象重建后打开，原文件保持不变。".into(),
+            });
+        }
         Ok(Self {
             model: OfdDocument {
                 metadata,
