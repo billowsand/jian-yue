@@ -1,8 +1,10 @@
-//! Repairs only a render copy for unembedded BMP Unicode Chinese CID fonts.
+//! Repairs only a render copy for unembedded BMP Unicode Chinese CID fonts,
+//! mislabeled CFF fonts, and tiny images that carry a high-resolution soft mask.
 //! Original document bytes, extracted text, and signature data are never written back.
 use crate::model::Issue;
 use anyhow::{Context, Result};
-use lopdf::{Dictionary, Object, Stream, dictionary};
+use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
+use std::io::Write;
 
 fn is_raw_cff(data: &[u8]) -> bool {
     data.len() > 4
@@ -11,6 +13,251 @@ fn is_raw_cff(data: &[u8]) -> bool {
         && data[2] >= 4
         && (1..=4).contains(&data[3])
         && usize::from(data[2]) <= data.len()
+}
+
+fn supports_image_expansion(doc: &lopdf::Document, stream: &Stream) -> bool {
+    let supported = |name: &[u8]| {
+        matches!(
+            name,
+            b"FlateDecode"
+                | b"LZWDecode"
+                | b"ASCIIHexDecode"
+                | b"ASCII85Decode"
+                | b"RunLengthDecode"
+        )
+    };
+    match stream.dict.get(b"Filter") {
+        Err(_) => true,
+        Ok(filter) => match doc.dereference(filter).ok().map(|(_, filter)| filter) {
+            Some(Object::Name(name)) => supported(name),
+            Some(Object::Array(filters)) => filters
+                .iter()
+                .all(|filter| filter.as_name().ok().is_some_and(|name| supported(name))),
+            _ => false,
+        },
+    }
+}
+
+fn color_components(doc: &lopdf::Document, obj: &Object) -> Option<u32> {
+    let (_, obj) = doc.dereference(obj).ok()?;
+    match obj {
+        Object::Name(name) => match name.as_slice() {
+            b"DeviceGray" => Some(1),
+            b"DeviceRGB" => Some(3),
+            b"DeviceCMYK" => Some(4),
+            _ => None,
+        },
+        Object::Array(array) => {
+            let first = array.first()?.as_name().ok()?;
+            match first {
+                b"Indexed" => Some(1),
+                b"CalGray" => Some(1),
+                b"CalRGB" | b"Lab" => Some(3),
+                b"Separation" => Some(1),
+                b"DeviceN" => doc
+                    .dereference(array.get(1)?)
+                    .ok()?
+                    .1
+                    .as_array()
+                    .ok()
+                    .map(|names| names.len() as u32),
+                b"ICCBased" => doc
+                    .dereference(array.get(1)?)
+                    .ok()?
+                    .1
+                    .as_stream()
+                    .ok()?
+                    .dict
+                    .get(b"N")
+                    .and_then(Object::as_i64)
+                    .ok()
+                    .and_then(|n| (1..=4).contains(&n).then_some(n as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn image_sample(
+    data: &[u8],
+    row_bytes: usize,
+    y: usize,
+    x: usize,
+    component: usize,
+    components: usize,
+    bits: usize,
+) -> u32 {
+    let index = x * components + component;
+    match bits {
+        8 => u32::from(data[y * row_bytes + index]),
+        16 => {
+            let offset = y * row_bytes + index * 2;
+            (u32::from(data[offset]) << 8) | u32::from(data[offset + 1])
+        }
+        _ => {
+            let bit = index * bits;
+            let shift = 8 - bits - (bit % 8);
+            (u32::from(data[y * row_bytes + bit / 8]) >> shift) & ((1u32 << bits) - 1)
+        }
+    }
+}
+
+fn put_image_sample(
+    row: &mut [u8],
+    x: usize,
+    component: usize,
+    components: usize,
+    bits: usize,
+    value: u32,
+) {
+    let index = x * components + component;
+    match bits {
+        8 => row[index] = value as u8,
+        16 => {
+            row[index * 2] = (value >> 8) as u8;
+            row[index * 2 + 1] = value as u8;
+        }
+        _ => {
+            let bit = index * bits;
+            let shift = 8 - bits - (bit % 8);
+            row[bit / 8] |= (value as u8) << shift;
+        }
+    }
+}
+
+/// PowerPoint 等导出器会把文字/图标画成“2x2 底图 + 高分辨率 SMask”。Hayro 0.4
+/// 按底图尺寸采样 SMask，遮罩被压成几个色块，文字就变成方块。这里在内存阅读
+/// 副本中把很小的底图按遮罩分辨率做最近邻放大，使两张图尺寸一致；原文件不变。
+fn repair_tiny_soft_mask_images(work: &mut lopdf::Document, original: &lopdf::Document) -> usize {
+    let candidates: Vec<(ObjectId, ObjectId)> = original
+        .objects
+        .iter()
+        .filter_map(|(id, obj)| {
+            let stream = obj.as_stream().ok()?;
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
+                return None;
+            }
+            let Object::Reference(smask) = stream.dict.get(b"SMask").ok()? else {
+                return None;
+            };
+            Some((*id, *smask))
+        })
+        .collect();
+    let mut repaired = 0;
+    for (image_id, smask_id) in candidates {
+        let Ok(image) = original.get_object(image_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let Ok(mask) = original.get_object(smask_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let num = |dict: &Dictionary, key: &[u8]| dict.get(key).and_then(Object::as_i64).ok();
+        let (Some(iw), Some(ih)) = (num(&image.dict, b"Width"), num(&image.dict, b"Height")) else {
+            continue;
+        };
+        let (Some(sw), Some(sh)) = (num(&mask.dict, b"Width"), num(&mask.dict, b"Height")) else {
+            continue;
+        };
+        if iw <= 0 || ih <= 0 || sw < iw || sh < ih {
+            continue;
+        }
+        let source_pixels = iw as u64 * ih as u64;
+        let target_pixels = sw as u64 * sh as u64;
+        if source_pixels > 65536
+            || target_pixels > 16_000_000
+            || target_pixels <= source_pixels.saturating_mul(2)
+        {
+            continue;
+        }
+        let Some(components) = image
+            .dict
+            .get(b"ColorSpace")
+            .ok()
+            .and_then(|cs| color_components(original, cs))
+        else {
+            continue;
+        };
+        let bits = num(&image.dict, b"BitsPerComponent").unwrap_or(8);
+        if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+            continue;
+        }
+        if !supports_image_expansion(original, image) {
+            continue;
+        }
+        let data = if image.dict.has(b"Filter") {
+            let Ok(data) = image.decompressed_content() else {
+                continue;
+            };
+            data
+        } else {
+            image.content.clone()
+        };
+        let source_row = (iw as usize * components as usize * bits as usize).div_ceil(8);
+        if data.len() < source_row * ih as usize {
+            continue;
+        }
+        let target_row = (sw as usize * components as usize * bits as usize).div_ceil(8);
+        let mut rows: Vec<Option<Vec<u8>>> = vec![None; ih as usize];
+        let mut output = Vec::with_capacity(target_row * sh as usize);
+        for y in 0..sh as usize {
+            let source_y = y * ih as usize / sh as usize;
+            if rows[source_y].is_none() {
+                let mut row = vec![0u8; target_row];
+                for x in 0..sw as usize {
+                    let source_x = x * iw as usize / sw as usize;
+                    for component in 0..components as usize {
+                        let value = image_sample(
+                            &data,
+                            source_row,
+                            source_y,
+                            source_x,
+                            component,
+                            components as usize,
+                            bits as usize,
+                        );
+                        put_image_sample(
+                            &mut row,
+                            x,
+                            component,
+                            components as usize,
+                            bits as usize,
+                            value,
+                        );
+                    }
+                }
+                rows[source_y] = Some(row);
+            }
+            output.extend_from_slice(rows[source_y].as_ref().expect("row was built"));
+        }
+        let compressed = {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder
+                .write_all(&output)
+                .ok()
+                .and_then(|()| encoder.finish().ok())
+        };
+        let target = work
+            .get_object_mut(image_id)
+            .and_then(Object::as_stream_mut)
+            .expect("image still exists");
+        if let Some(compressed) = compressed {
+            target.content = compressed;
+            target.dict.set("Filter", "FlateDecode");
+        } else {
+            target.content = output;
+            target.dict.remove(b"Filter");
+        }
+        target.dict.set("Width", sw);
+        target.dict.set("Height", sh);
+        target.dict.remove(b"DecodeParms");
+        target.dict.remove(b"DL");
+        let length = target.content.len() as i64;
+        target.dict.set("Length", length);
+        repaired += 1;
+    }
+    repaired
 }
 
 pub fn prepare(
@@ -131,48 +378,63 @@ pub fn prepare(
             message: "字体文件以 FontFile2 嵌入但内容为 CFF；已在内存阅读副本中按 CIDFontType0C 修正，原文件保持不变。".into(),
         });
     }
-    if replacements.is_empty() && raw_cff.is_empty() {
+    let repaired_images = repair_tiny_soft_mask_images(&mut work, original);
+    if repaired_images > 0 {
+        issues.push(Issue {
+            severity: "info".into(),
+            clause: "PDF".into(),
+            location: "图像".into(),
+            message: format!(
+                "检测到 {repaired_images} 个低分辨率底图叠加高分辨率软遮罩的文字/图标图像；已在内存阅读副本中按遮罩分辨率重建，原文件保持不变。"
+            ),
+        });
+    }
+    if replacements.is_empty() && raw_cff.is_empty() && repaired_images == 0 {
         return Ok((bytes.to_vec(), issues, limitations));
     }
-    let face = ttf_parser::Face::parse(crate::fonts::DEFAULT_CJK, 0).context("内置中文字体损坏")?;
-    let mut mapping = vec![0u8; 65536 * 2];
-    let mut widths: Vec<Object> = vec![];
-    for value in 0..=65535u32 {
-        if let Some(glyph) = char::from_u32(value).and_then(|c| face.glyph_index(c)) {
-            let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as i64 * 1000
-                / face.units_per_em() as i64;
-            if width != 1000 {
-                widths.push(Object::Integer(value as i64));
-                widths.push(Object::Array(vec![Object::Integer(width)]));
+    if !replacements.is_empty() {
+        let face =
+            ttf_parser::Face::parse(crate::fonts::DEFAULT_CJK, 0).context("内置中文字体损坏")?;
+        let mut mapping = vec![0u8; 65536 * 2];
+        let mut widths: Vec<Object> = vec![];
+        for value in 0..=65535u32 {
+            if let Some(glyph) = char::from_u32(value).and_then(|c| face.glyph_index(c)) {
+                let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as i64
+                    * 1000
+                    / face.units_per_em() as i64;
+                if width != 1000 {
+                    widths.push(Object::Integer(value as i64));
+                    widths.push(Object::Array(vec![Object::Integer(width)]));
+                }
+                mapping[value as usize * 2..value as usize * 2 + 2]
+                    .copy_from_slice(&glyph.0.to_be_bytes());
             }
-            mapping[value as usize * 2..value as usize * 2 + 2]
-                .copy_from_slice(&glyph.0.to_be_bytes());
         }
-    }
-    let font_file = work.add_object(Stream::new(
-        dictionary! {"Length1"=>crate::fonts::DEFAULT_CJK.len()as i64},
-        crate::fonts::DEFAULT_CJK.to_vec(),
-    ));
-    let gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
-    let descriptor=work.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>"NotoSansSC-Regular","Flags"=>4,"FontBBox"=>vec![Object::Integer(-1000),Object::Integer(-1000),Object::Integer(2000),Object::Integer(2000)],"ItalicAngle"=>0,"Ascent"=>1160,"Descent"=>-288,"CapHeight"=>733,"StemV"=>80,"FontFile2"=>font_file});
-    for (id, mut font, mut desc) in replacements {
-        desc.set("Type", "Font");
-        desc.set("Subtype", "CIDFontType2");
-        desc.set("BaseFont", "NotoSansSC-Regular");
-        desc.set("CIDSystemInfo",dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0});
-        desc.set("FontDescriptor", descriptor);
-        desc.set("CIDToGIDMap", gid_map);
-        // In a UniGB-UCS2/UTF16 PDF content codes are BMP Unicode; remapping the
-        // render copy to Identity-H lets the explicit CIDToGIDMap select glyphs.
-        // Original W tables are keyed by Adobe-GB1 CID and must not be reused.
-        desc.remove(b"W");
-        desc.remove(b"W2");
-        desc.set("DW", 1000);
-        desc.set("W", Object::Array(widths.clone()));
-        let desc_id = work.add_object(desc);
-        font.set("DescendantFonts", vec![Object::Reference(desc_id)]);
-        font.set("Encoding", "Identity-H");
-        work.objects.insert(id, Object::Dictionary(font));
+        let font_file = work.add_object(Stream::new(
+            dictionary! {"Length1"=>crate::fonts::DEFAULT_CJK.len()as i64},
+            crate::fonts::DEFAULT_CJK.to_vec(),
+        ));
+        let gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
+        let descriptor=work.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>"NotoSansSC-Regular","Flags"=>4,"FontBBox"=>vec![Object::Integer(-1000),Object::Integer(-1000),Object::Integer(2000),Object::Integer(2000)],"ItalicAngle"=>0,"Ascent"=>1160,"Descent"=>-288,"CapHeight"=>733,"StemV"=>80,"FontFile2"=>font_file});
+        for (id, mut font, mut desc) in replacements {
+            desc.set("Type", "Font");
+            desc.set("Subtype", "CIDFontType2");
+            desc.set("BaseFont", "NotoSansSC-Regular");
+            desc.set("CIDSystemInfo",dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0});
+            desc.set("FontDescriptor", descriptor);
+            desc.set("CIDToGIDMap", gid_map);
+            // In a UniGB-UCS2/UTF16 PDF content codes are BMP Unicode; remapping the
+            // render copy to Identity-H lets the explicit CIDToGIDMap select glyphs.
+            // Original W tables are keyed by Adobe-GB1 CID and must not be reused.
+            desc.remove(b"W");
+            desc.remove(b"W2");
+            desc.set("DW", 1000);
+            desc.set("W", Object::Array(widths.clone()));
+            let desc_id = work.add_object(desc);
+            font.set("DescendantFonts", vec![Object::Reference(desc_id)]);
+            font.set("Encoding", "Identity-H");
+            work.objects.insert(id, Object::Dictionary(font));
+        }
     }
     let mut result = vec![];
     work.save_to(&mut result)?;
@@ -213,6 +475,52 @@ mod tests {
         assert_eq!(
             stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
             b"CIDFontType0C"
+        );
+    }
+
+    #[test]
+    fn upscales_tiny_image_to_soft_mask_resolution() {
+        let mut doc = Document::with_version("1.4");
+        let mask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4i64,
+                "Height" => 4i64,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 1i64,
+            },
+            vec![0b1111_0000, 0b0000_1111, 0b1111_0000, 0b0000_1111],
+        ));
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2i64,
+                "Height" => 2i64,
+                "ColorSpace" => Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Integer(1),
+                    Object::string_literal(vec![0u8, 0, 0, 255, 255, 255]),
+                ]),
+                "BitsPerComponent" => 1i64,
+                "SMask" => Object::Reference(mask_id),
+            },
+            vec![0b0100_0000, 0b1000_0000],
+        ));
+        let (out, issues, _) = prepare(&doc, b"").unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("软遮罩")));
+        // 原文件对象保持不变。
+        let original = doc.get_object(image_id).unwrap().as_stream().unwrap();
+        assert_eq!(original.dict.get(b"Width").unwrap().as_i64().unwrap(), 2);
+        let fixed = Document::load_mem(&out).unwrap();
+        let stream = fixed.get_object(image_id).unwrap().as_stream().unwrap();
+        assert_eq!(stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 4);
+        assert_eq!(stream.dict.get(b"Height").unwrap().as_i64().unwrap(), 4);
+        assert_eq!(
+            stream.decompressed_content().unwrap(),
+            vec![0b0011_0000, 0b0011_0000, 0b1100_0000, 0b1100_0000]
         );
     }
 }

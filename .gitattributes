@@ -1,0 +1,14 @@
+# 文档与二进制资源按原始字节检出，避免 Windows 的 CRLF 转换破坏样本、字体和图标。
+*.pdf binary
+*.ofd binary
+*.p12 binary
+*.p7s binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary

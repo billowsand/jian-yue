@@ -152,8 +152,6 @@ pub fn install_styles(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy)]
 pub enum Icon {
-    Open,
-    Print,
     Single,
     Search,
     Outline,
@@ -184,28 +182,6 @@ pub fn icon(painter: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color3
         );
     };
     match kind {
-        Icon::Open => {
-            path(&[
-                (-9., 7.),
-                (-9., -6.),
-                (-3., -6.),
-                (-1., -3.),
-                (9., -3.),
-                (7., 7.),
-                (-9., 7.),
-            ]);
-        }
-        Icon::Print => {
-            box_at(-9., -4., 18., 11.);
-            box_at(-6., -10., 12., 7.);
-            painter.rect_filled(
-                egui::Rect::from_min_max(point(-6., 2.), point(6., 10.)),
-                0.,
-                Color32::WHITE,
-            );
-            box_at(-6., 2., 12., 8.);
-            line((-3., 5.), (3., 5.));
-        }
         Icon::Single => {
             box_at(-7., -10., 14., 20.);
             for y in [-4., 0., 4.] {

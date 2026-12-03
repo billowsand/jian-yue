@@ -394,7 +394,8 @@ try {
 
     $gitCommit = ''
     if (Get-Command git.exe -ErrorAction SilentlyContinue) {
-        $gitCommit = (& git.exe -C $ProjectRoot rev-parse --short HEAD 2>$null)
+        # 标记未提交改动，避免测试包被误认为完全对应某个提交。
+        $gitCommit = (& git.exe -C $ProjectRoot describe --always --dirty 2>$null)
         if ($LASTEXITCODE -ne 0) {
             $gitCommit = ''
         }

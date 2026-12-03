@@ -386,7 +386,7 @@ impl ReaderApp {
             start_page,
             zoom: 1.,
             rotation: 0,
-            fit: Fit::Manual,
+            fit: Fit::Page,
             dpi: 1.,
             continuous: !single,
             fullscreen: false,
@@ -469,6 +469,8 @@ impl ReaderApp {
         self.print_dialog.open = false;
         self.page = 0;
         self.page_input = 1;
+        self.zoom = 1.;
+        self.fit = Fit::Page;
         self.loading = true;
         self.status = "正在打开文档…".into();
         let _ = self.tx.send(Command::Load {
@@ -1786,10 +1788,19 @@ impl ReaderApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = widgets::ITEM_HEIGHT;
                 ui.horizontal(|ui| {
-                    if widgets::rail(ui, Icon::Open, "打开文档", false).clicked() {
+                    if widgets::icon_button(ui, ph::FOLDER_OPEN, "打开文档", false, true).clicked()
+                    {
                         self.pick(ui.ctx())
                     }
-                    if widgets::rail(ui, Icon::Print, "打印", false).clicked() && !self.busy {
+                    if widgets::icon_button(
+                        ui,
+                        ph::PRINTER,
+                        "打印",
+                        false,
+                        self.doc.is_some() && !self.busy,
+                    )
+                    .clicked()
+                    {
                         self.open_print()
                     }
                     ui.menu_button("文件", |ui| {
@@ -1856,21 +1867,6 @@ impl ReaderApp {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::rail(
-                            ui,
-                            Icon::Info,
-                            "文档信息",
-                            self.sidebar_open && self.tab == Tab::Info,
-                        )
-                        .clicked()
-                        {
-                            self.change_tab(Tab::Info)
-                        }
-                        if widgets::rail(ui, Icon::Search, "查找文字 (Ctrl+F)", self.search_open)
-                            .clicked()
-                        {
-                            self.search()
-                        }
                         for (tab, label) in [
                             (WorkTab::Settings, "设置"),
                             (WorkTab::Edit, "编辑"),
@@ -2239,22 +2235,39 @@ impl ReaderApp {
             vec![self.page]
         };
         let max_width = indices.iter().map(|i| sizes[*i].x).fold(0f32, f32::max);
-        let mut next_top = 12.;
+        // 单页且整页放得下时上下留白相等，让纸张居中；放不下时从顶部开始滚动。
+        let available = ui.available_size();
+        let page_size = sizes[self.page];
+        let centered =
+            !self.continuous && page_size.x <= available.x - 8. && page_size.y <= available.y - 8.;
+        let top_pad = if centered {
+            ((available.y - page_size.y) * 0.5 - 0.5).max(12.)
+        } else {
+            12.
+        };
+        let mut next_top = top_pad;
         let mut starts = Vec::with_capacity(indices.len());
         let mut ends = Vec::with_capacity(indices.len());
-        for i in &indices {
+        for (n, i) in indices.iter().enumerate() {
             starts.push(next_top);
             ends.push(next_top + sizes[*i].y);
-            next_top += sizes[*i].y + spacing;
+            next_top += sizes[*i].y;
+            if n + 1 < indices.len() {
+                next_top += spacing;
+            }
         }
-        let total_height = next_top + 12.;
-        let content_width = (ui.available_width() - 18.).max(max_width + 64.);
+        let total_height = next_top + if centered { top_pad } else { 12. };
+        let content_width = if centered {
+            available.x
+        } else {
+            (available.x - 18.).max(max_width + 64.)
+        };
         let mut visible = vec![];
         let mut active = self.page;
         let target = self.scroll_target;
         let target_y = target.map(|page| {
             let top = if self.continuous {
-                12. + sizes.iter().take(page).map(|s| s.y + spacing).sum::<f32>()
+                top_pad + sizes.iter().take(page).map(|s| s.y + spacing).sum::<f32>()
             } else {
                 0.
             };
@@ -2443,18 +2456,6 @@ impl eframe::App for ReaderApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.small_button("‹").clicked() {
-                        self.goto(self.page.saturating_sub(1))
-                    }
-                    ui.label(format!(
-                        "{} / {}",
-                        self.page + 1,
-                        self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0)
-                    ));
-                    if ui.small_button("›").clicked() {
-                        self.goto(self.page + 1)
-                    }
-                    ui.separator();
                     if self.loading || self.busy || !self.pending.is_empty() {
                         ui.spinner();
                     }
@@ -2474,19 +2475,6 @@ impl eframe::App for ReaderApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new("内置中文字体").size(11.).color(muted()));
-                        let mut percent = self.zoom * 100.;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut percent, 10.0..=400.)
-                                    .show_value(false)
-                                    .logarithmic(true),
-                            )
-                            .changed()
-                        {
-                            self.fit = Fit::Manual;
-                            self.zoom = percent / 100.
-                        }
-                        ui.label(format!("{:.0}%", self.zoom * 100.));
                     });
                 });
             });
@@ -2623,7 +2611,7 @@ mod tests {
             start_page: 1,
             zoom: 1.,
             rotation: 0,
-            fit: Fit::Manual,
+            fit: Fit::Page,
             dpi: 1.,
             continuous: true,
             fullscreen: false,
