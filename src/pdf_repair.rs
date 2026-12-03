@@ -137,14 +137,22 @@ pub fn rebuild_xref(bytes: &[u8]) -> Option<Vec<u8>> {
     // last %%EOF, and CNKI appends producer XML after it. Appending a fresh
     // xref at the physical end works for both; the last startxref wins.
     let base = bytes;
-    let trailer = find_trailer_dict(base)?;
-    if find_reference(trailer, b"/Encrypt").is_some() {
+    let trailer = find_trailer_dict(base);
+    if trailer
+        .and_then(|dict| find_reference(dict, b"/Encrypt"))
+        .is_some()
+    {
         return None;
     }
     // Linearized PDFs often keep /Root in the first-page trailer while the
-    // final overflow trailer only repeats /Size and /ID.
-    let root = find_reference(trailer, b"/Root").or_else(|| find_reference(base, b"/Root"))?;
-    let info = find_reference(trailer, b"/Info").or_else(|| find_reference(base, b"/Info"));
+    // final overflow trailer only repeats /Size and /ID. Cross-reference
+    // streams have no `trailer` keyword, so fall back to scanning for /Root.
+    let root = trailer
+        .and_then(|dict| find_reference(dict, b"/Root"))
+        .or_else(|| find_reference(base, b"/Root"))?;
+    let info = trailer
+        .and_then(|dict| find_reference(dict, b"/Info"))
+        .or_else(|| find_reference(base, b"/Info"));
     let objects = scan_objects(base);
     let size = objects.keys().next_back().copied()?.checked_add(1)?;
     let xref_at = base.len() + 2;

@@ -84,6 +84,27 @@ impl Document {
             "PDF 文件超过 128 MiB 限制"
         );
         let source_hash = hex::encode(sha2::Sha256::digest(&bytes));
+        // Huge page counts are not useful with the eager text index anyway;
+        // skip lopdf entirely and open them through the renderer.
+        if bytes.len() > 8 * 1024 * 1024
+            && let Ok(pdf) = hayro::Pdf::new(Arc::new(bytes.clone()))
+            && pdf.pages().len() > 800
+        {
+            let version = if bytes.starts_with(b"%PDF-") && bytes.len() >= 8 {
+                String::from_utf8_lossy(&bytes[5..8]).trim().to_string()
+            } else {
+                String::new()
+            };
+            let mut doc = Self::pdf_from_hayro(pdf, version, source_hash, false)?;
+            doc.model.issues.push(Issue {
+                severity: "warning".into(),
+                clause: "PDF".into(),
+                location: "文档".into(),
+                message: "PDF 页数超过 800，已用渲染模式打开；文字搜索、大纲和文字导出不可用。"
+                    .into(),
+            });
+            return Ok(doc);
+        }
         let (parsed, repaired) = match lopdf::Document::load_mem(&bytes) {
             Ok(parsed) => (parsed, None),
             Err(first_error) => {
@@ -111,11 +132,23 @@ impl Document {
         };
         let pdf = hayro::Pdf::new(Arc::new(render_bytes))
             .map_err(|e| anyhow::anyhow!("PDF 解析失败: {e:?}"))?;
+        let page_count = pdf.pages().len();
         ensure!(
-            !pdf.pages().is_empty() && pdf.pages().len() <= 2000,
-            "PDF 页面数量无效或超过 2000 页"
+            page_count > 0 && page_count <= 20_000,
+            "PDF 页面数量无效或超过 20000 页"
         );
+        let extract_text = page_count <= 800;
         let mut issues = font_issues;
+        if !extract_text {
+            issues.push(Issue {
+                severity: "warning".into(),
+                clause: "PDF".into(),
+                location: "文档".into(),
+                message:
+                    "PDF 页数超过 800，已跳过全文文字索引以加快打开；搜索和全文文字导出不可用。"
+                        .into(),
+            });
+        }
         let info = parsed
             .trailer
             .get(b"Info")
@@ -146,18 +179,35 @@ impl Document {
                 w.is_finite() && h.is_finite() && w > 0. && h > 0. && w <= 56000. && h <= 56000.,
                 "PDF 页面尺寸无效或过大"
             );
-            let text = match text_source.extract_text(&[(i + 1) as u32]) {
-                Ok(s) => s,
-                Err(e) => {
-                    if issues.len() < 100 {
-                        issues.push(Issue {
-                            severity: "warning".into(),
-                            clause: "PDF".into(),
-                            location: format!("第 {} 页", i + 1),
-                            message: format!("文字提取失败，仍可阅读页面: {e}"),
-                        });
+            let text = if !extract_text {
+                String::new()
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    text_source.extract_text(&[(i + 1) as u32])
+                })) {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        if issues.len() < 100 {
+                            issues.push(Issue {
+                                severity: "warning".into(),
+                                clause: "PDF".into(),
+                                location: format!("第 {} 页", i + 1),
+                                message: format!("文字提取失败，仍可阅读页面: {e}"),
+                            });
+                        }
+                        String::new()
                     }
-                    String::new()
+                    Err(_) => {
+                        if issues.len() < 100 {
+                            issues.push(Issue {
+                                severity: "warning".into(),
+                                clause: "PDF".into(),
+                                location: format!("第 {} 页", i + 1),
+                                message: "文字提取异常，仍可阅读页面".into(),
+                            });
+                        }
+                        String::new()
+                    }
                 }
             };
             pages.push(Page {
@@ -173,8 +223,10 @@ impl Document {
                 text,
             });
         }
-        let outlines = parsed
-            .get_toc()
+        let toc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parsed.get_toc()))
+            .ok()
+            .and_then(|result| result.ok());
+        let outlines = toc
             .map(|toc| {
                 toc.toc
                     .into_iter()
@@ -239,9 +291,18 @@ impl Document {
                 anyhow::anyhow!("PDF 解析失败: {e:?}")
             }
         })?;
+        Self::pdf_from_hayro(pdf, version, source_hash, encrypted)
+    }
+
+    fn pdf_from_hayro(
+        pdf: hayro::Pdf,
+        version: String,
+        source_hash: String,
+        encrypted: bool,
+    ) -> Result<Self> {
         ensure!(
-            !pdf.pages().is_empty() && pdf.pages().len() <= 2000,
-            "PDF 页面数量无效或超过 2000 页"
+            !pdf.pages().is_empty() && pdf.pages().len() <= 20_000,
+            "PDF 页面数量无效或超过 20000 页"
         );
         let mut pages = vec![];
         for (i, p) in pdf.pages().iter().enumerate() {

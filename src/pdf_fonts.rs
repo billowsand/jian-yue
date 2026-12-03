@@ -4,7 +4,7 @@
 use crate::model::Issue;
 use anyhow::{Context, Result};
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 pub type PreparedPdf = (Vec<u8>, Vec<Issue>, Vec<String>, bool);
@@ -101,6 +101,454 @@ fn collect_used_codes(doc: &lopdf::Document) -> Option<BTreeSet<u32>> {
         }
     }
     (!codes.is_empty() && codes.len() <= 20_000).then_some(codes)
+}
+
+#[derive(Debug)]
+enum CMapToken {
+    Hex(Vec<u8>),
+    Word(Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn cmap_tokens(data: &[u8]) -> Vec<CMapToken> {
+    let mut tokens = vec![];
+    let mut i = 0;
+    while i < data.len() {
+        let byte = data[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if byte == b'%' {
+            while i < data.len() && !matches!(data[i], b'\r' | b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if byte == b'<' {
+            if data.get(i + 1) == Some(&b'<') {
+                tokens.push(CMapToken::Word(b"<<".to_vec()));
+                i += 2;
+                continue;
+            }
+            let mut high = None;
+            let mut bytes = vec![];
+            i += 1;
+            while i < data.len() && data[i] != b'>' {
+                if let Some(nibble) = hex_value(data[i]) {
+                    if let Some(high_nibble) = high.take() {
+                        bytes.push((high_nibble << 4) | nibble);
+                    } else {
+                        high = Some(nibble);
+                    }
+                }
+                i += 1;
+            }
+            if let Some(high_nibble) = high {
+                bytes.push(high_nibble << 4);
+            }
+            tokens.push(CMapToken::Hex(bytes));
+            i += 1;
+            continue;
+        }
+        if byte == b'[' {
+            tokens.push(CMapToken::ArrayStart);
+            i += 1;
+            continue;
+        }
+        if byte == b']' {
+            tokens.push(CMapToken::ArrayEnd);
+            i += 1;
+            continue;
+        }
+        if byte == b'(' {
+            i += 1;
+            while i < data.len() {
+                if data[i] == b'\\' {
+                    i += 2;
+                } else if data[i] == b')' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let start = i;
+        while i < data.len()
+            && !data[i].is_ascii_whitespace()
+            && !matches!(data[i], b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%')
+        {
+            i += 1;
+        }
+        if i > start {
+            tokens.push(CMapToken::Word(data[start..i].to_vec()));
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn code_value(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |value, byte| (value << 8) | u32::from(*byte))
+}
+
+fn unicode_from_bytes(bytes: &[u8]) -> Option<char> {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
+    char::decode_utf16(units).flatten().next()
+}
+
+fn increment_utf16(bytes: &[u8], offset: u32) -> Option<char> {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
+    let last = units.last_mut()?;
+    *last = last.wrapping_add(offset as u16);
+    char::decode_utf16(units).flatten().next()
+}
+
+/// Parse the common bfchar/bfrange subset of a ToUnicode CMap.
+fn parse_tounicode(data: &[u8]) -> BTreeMap<u32, char> {
+    let tokens = cmap_tokens(data);
+    let mut map = BTreeMap::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            CMapToken::Word(word) if word.as_slice() == b"beginbfchar" => {
+                i += 1;
+                while i + 1 < tokens.len() {
+                    if matches!(&tokens[i], CMapToken::Word(w) if w.as_slice() == b"endbfchar") {
+                        i += 1;
+                        break;
+                    }
+                    if let (CMapToken::Hex(source), CMapToken::Hex(target)) =
+                        (&tokens[i], &tokens[i + 1])
+                    {
+                        if source.len() <= 2
+                            && let Some(ch) = unicode_from_bytes(target)
+                        {
+                            map.insert(code_value(source), ch);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            CMapToken::Word(word) if word.as_slice() == b"beginbfrange" => {
+                i += 1;
+                while i < tokens.len() {
+                    if matches!(&tokens[i], CMapToken::Word(w) if w.as_slice() == b"endbfrange") {
+                        i += 1;
+                        break;
+                    }
+                    if i + 1 >= tokens.len() {
+                        break;
+                    }
+                    let (CMapToken::Hex(low), CMapToken::Hex(high)) = (&tokens[i], &tokens[i + 1])
+                    else {
+                        i += 1;
+                        continue;
+                    };
+                    let low = code_value(low);
+                    let high = code_value(high);
+                    i += 2;
+                    if i >= tokens.len() {
+                        break;
+                    }
+                    match &tokens[i] {
+                        CMapToken::Hex(target) => {
+                            if high >= low && high - low <= 65535 {
+                                for offset in 0..=high - low {
+                                    if let Some(ch) = increment_utf16(target, offset) {
+                                        map.insert(low + offset, ch);
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                        CMapToken::ArrayStart => {
+                            i += 1;
+                            let mut offset = 0u32;
+                            while i < tokens.len() {
+                                match &tokens[i] {
+                                    CMapToken::Hex(target) => {
+                                        if low + offset <= high
+                                            && let Some(ch) = unicode_from_bytes(target)
+                                        {
+                                            map.insert(low + offset, ch);
+                                        }
+                                        offset += 1;
+                                        i += 1;
+                                    }
+                                    CMapToken::ArrayEnd => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    _ => i += 1,
+                                }
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    map
+}
+
+fn has_jbig2_filter(doc: &lopdf::Document, stream: &Stream) -> bool {
+    let Ok(filter) = stream.dict.get(b"Filter") else {
+        return false;
+    };
+    let (_, filter) = doc.dereference(filter).ok().unwrap_or((None, filter));
+    match filter {
+        Object::Name(name) => name.as_slice() == b"JBIG2Decode",
+        Object::Array(filters) => filters
+            .iter()
+            .any(|filter| filter.as_name().ok() == Some(b"JBIG2Decode")),
+        _ => false,
+    }
+}
+
+fn jbig2_globals(doc: &lopdf::Document, image: &Stream) -> Option<Vec<u8>> {
+    let parms = image.dict.get(b"DecodeParms").ok()?;
+    let parms = match parms {
+        Object::Array(array) => array.first()?,
+        other => other,
+    };
+    let (_, parms) = doc.dereference(parms).ok()?;
+    let parms = parms.as_dict().ok()?;
+    let (_, globals) = doc.dereference(parms.get(b"JBIG2Globals").ok()?).ok()?;
+    let globals = globals.as_stream().ok()?;
+    Some(
+        globals
+            .decompressed_content()
+            .unwrap_or_else(|_| globals.content.clone()),
+    )
+}
+
+struct Jbig2Luma<'a> {
+    data: &'a mut [u8],
+    position: usize,
+}
+
+impl hayro_jbig2::Decoder for Jbig2Luma<'_> {
+    fn push_pixel(&mut self, black: bool) {
+        if self.position < self.data.len() {
+            self.data[self.position] = if black { 0 } else { 255 };
+            self.position += 1;
+        }
+    }
+
+    fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+        let count = (chunk_count as usize * 8).min(self.data.len() - self.position);
+        self.data[self.position..self.position + count].fill(if black { 0 } else { 255 });
+        self.position += count;
+    }
+
+    fn next_line(&mut self) {}
+}
+
+fn deflate(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(data)
+        .ok()
+        .and_then(|()| encoder.finish().ok())
+}
+
+fn jbig2_stats(doc: &lopdf::Document) -> (usize, u64) {
+    let mut count = 0;
+    let mut pixels = 0u64;
+    for object in doc.objects.values() {
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        if !has_jbig2_filter(doc, stream) {
+            continue;
+        }
+        count += 1;
+        let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok();
+        let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok();
+        if let (Some(width), Some(height)) = (width, height)
+            && width > 0
+            && height > 0
+        {
+            pixels = pixels.saturating_add(width as u64 * height as u64);
+        }
+    }
+    (count, pixels)
+}
+
+/// Hayro 0.4 cannot decode JBIG2. Decode scanned-page images once in the render
+/// copy, or replace them with a white placeholder if the stream is unsupported,
+/// so a single JBIG2 image cannot make the whole page hang.
+fn repair_jbig2_images(work: &mut lopdf::Document, original: &lopdf::Document) -> (usize, usize) {
+    let candidates: Vec<ObjectId> = original
+        .objects
+        .iter()
+        .filter_map(|(id, object)| {
+            let stream = object.as_stream().ok()?;
+            has_jbig2_filter(original, stream).then_some(*id)
+        })
+        .collect();
+    let mut repaired = 0;
+    let mut failed = 0;
+    for id in candidates {
+        let Ok(image) = original.get_object(id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let width = image.dict.get(b"Width").and_then(Object::as_i64).ok();
+        let height = image.dict.get(b"Height").and_then(Object::as_i64).ok();
+        let (Some(width), Some(height)) = (width, height) else {
+            continue;
+        };
+        if width <= 0 || height <= 0 || width as u64 * height as u64 > 16_000_000 {
+            continue;
+        }
+        let (width, height) = (width as u32, height as u32);
+        let data = image.content.clone();
+        let globals = jbig2_globals(original, image);
+        let decoded = hayro_jbig2::Image::new_embedded(&data, globals.as_deref())
+            .or_else(|_| hayro_jbig2::Image::new(&data));
+        let mut pixels = vec![255u8; width as usize * height as usize];
+        let ok = decoded.is_ok_and(|decoded| {
+            let mut sink = Jbig2Luma {
+                data: &mut pixels,
+                position: 0,
+            };
+            decoded.decode(&mut sink).is_ok()
+        });
+        let target = work
+            .get_object_mut(id)
+            .and_then(Object::as_stream_mut)
+            .expect("image still exists");
+        if ok {
+            let compressed = deflate(&pixels);
+            if let Some(compressed) = compressed {
+                target.content = compressed;
+                target.dict.set("Filter", "FlateDecode");
+            } else {
+                target.content = pixels;
+                target.dict.remove(b"Filter");
+            }
+            target.dict.set("BitsPerComponent", 8);
+            target.dict.set("ColorSpace", "DeviceGray");
+            target.dict.remove(b"ImageMask");
+            target.dict.remove(b"DecodeParms");
+            repaired += 1;
+        } else {
+            // A blank placeholder avoids an infinite/very slow render loop.
+            let row = (width as usize).div_ceil(8);
+            let white = vec![0xFFu8; row * height as usize];
+            target.content = white;
+            target.dict.remove(b"Filter");
+            target.dict.remove(b"DecodeParms");
+            target.dict.set("BitsPerComponent", 1);
+            target.dict.set("ColorSpace", "DeviceGray");
+            target.dict.remove(b"ImageMask");
+            failed += 1;
+        }
+        target.dict.set("Width", i64::from(width));
+        target.dict.set("Height", i64::from(height));
+        let length = target.content.len() as i64;
+        target.dict.set("Length", length);
+    }
+    (repaired, failed)
+}
+
+fn to_unicode_program(entries: &BTreeMap<u32, char>) -> String {
+    let mut program = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         1 begincodespacerange\n\
+         <0000> <FFFF>\n\
+         endcodespacerange\n",
+    );
+    let entries: Vec<_> = entries.iter().collect();
+    for chunk in entries.chunks(100) {
+        program.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (code, ch) in chunk {
+            let mut utf16 = [0u16; 2];
+            let units = ch.encode_utf16(&mut utf16);
+            let target = units
+                .iter()
+                .map(|unit| format!("{unit:04X}"))
+                .collect::<String>();
+            program.push_str(&format!("<{code:04X}> <{target}>\n"));
+        }
+        program.push_str("endbfchar\n");
+    }
+    program.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    program
+}
+
+/// Some producers write ToUnicode CMaps that lopdf rejects. Rewrite them into a
+/// minimal bfchar-only CMap for Identity-H fonts, where source codes are CIDs.
+fn sanitize_identity_tounicode(work: &mut lopdf::Document, original: &lopdf::Document) -> usize {
+    let candidates: Vec<(ObjectId, ObjectId)> = original
+        .objects
+        .iter()
+        .filter_map(|(id, object)| {
+            let font = object.as_dict().ok()?;
+            if font.get(b"Type").and_then(Object::as_name).ok() != Some(b"Font")
+                || font.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Type0")
+                || font.get(b"Encoding").and_then(Object::as_name).ok() != Some(b"Identity-H")
+            {
+                return None;
+            }
+            if font.get_font_encoding(original).is_ok() {
+                return None;
+            }
+            let Object::Reference(to_unicode) = font.get(b"ToUnicode").ok()? else {
+                return None;
+            };
+            Some((*id, *to_unicode))
+        })
+        .collect();
+    let mut sanitized = 0;
+    for (font_id, to_unicode) in candidates {
+        let Ok(stream) = original.get_object(to_unicode).and_then(Object::as_stream) else {
+            continue;
+        };
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        let map = parse_tounicode(&data);
+        if map.is_empty() {
+            continue;
+        }
+        let replacement = work.add_object(Stream::new(
+            Dictionary::new(),
+            to_unicode_program(&map).into_bytes(),
+        ));
+        if let Ok(font) = work.get_object_mut(font_id).and_then(Object::as_dict_mut) {
+            font.set("ToUnicode", Object::Reference(replacement));
+            sanitized += 1;
+        }
+    }
+    sanitized
 }
 
 fn gbk_cmap_program() -> String {
@@ -412,6 +860,7 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
     let mut limitations = vec![];
     let mut replacements = vec![];
     let mut gbk_replacements = vec![];
+    let mut identity_replacements = vec![];
     for (id, obj) in &original.objects {
         let Ok(font) = obj.as_dict() else { continue };
         if font.get(b"Type").and_then(Object::as_name).ok() != Some(b"Font") {
@@ -459,6 +908,34 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
         } else if matches!(encoding, b"GBK-EUC-H") {
             gbk_replacements.push((*id, font.clone()));
             issues.push(Issue{severity:"info".into(),clause:"PDF".into(),location:format!("字体 {name}"),message:"未嵌入中文字体，编码 GBK-EUC-H；在内存中的阅读副本按 GBK 映射使用内置 Noto Sans SC 替代，原文件保持不变。".into()});
+        } else if matches!(encoding, b"Identity-H") {
+            let unicode = font
+                .get(b"ToUnicode")
+                .ok()
+                .and_then(|o| original.dereference(o).ok())
+                .and_then(|(_, o)| o.as_stream().ok())
+                .map(|stream| {
+                    stream
+                        .decompressed_content()
+                        .unwrap_or_else(|_| stream.content.clone())
+                })
+                .map(|data| parse_tounicode(&data))
+                .unwrap_or_default();
+            if unicode.is_empty() {
+                let msg = format!(
+                    "PDF 字体 {name} 未嵌入，编码 Identity-H 且无可用 ToUnicode 映射，相关文字可能缺失"
+                );
+                limitations.push(msg.clone());
+                issues.push(Issue {
+                    severity: "warning".into(),
+                    clause: "PDF".into(),
+                    location: format!("字体对象 {}", id.0),
+                    message: msg,
+                });
+            } else {
+                identity_replacements.push((*id, font.clone(), unicode));
+                issues.push(Issue{severity:"info".into(),clause:"PDF".into(),location:format!("字体 {name}"),message:"未嵌入中文字体，编码 Identity-H；已按 ToUnicode 映射在内存阅读副本中使用内置 Noto Sans SC 替代，原文件保持不变。".into()});
+            }
         } else {
             let msg = format!(
                 "PDF 字体 {name} 未嵌入，编码 {} 暂不支持替代，相关文字可能缺失",
@@ -536,20 +1013,73 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
             ),
         });
     }
+    let (jbig2_count, jbig2_pixels) = jbig2_stats(original);
+    let (repaired_jbig2, failed_jbig2, _skipped_jbig2) = if jbig2_count > 50
+        || jbig2_pixels > 64_000_000
+    {
+        issues.push(Issue {
+                severity: "warning".into(),
+                clause: "PDF".into(),
+                location: "图像".into(),
+                message: format!(
+                    "检测到 {jbig2_count} 个 JBIG2 扫描图像；为避免打开过慢，未预解码，部分扫描页可能显示不完整。"
+                ),
+            });
+        (0, 0, jbig2_count)
+    } else {
+        let (repaired, failed) = repair_jbig2_images(&mut work, original);
+        (repaired, failed, 0)
+    };
+    if repaired_jbig2 > 0 {
+        issues.push(Issue {
+            severity: "info".into(),
+            clause: "PDF".into(),
+            location: "图像".into(),
+            message: format!(
+                "检测到 {repaired_jbig2} 个 JBIG2 扫描图像；已在内存阅读副本中解码，原文件保持不变。"
+            ),
+        });
+    }
+    if failed_jbig2 > 0 {
+        issues.push(Issue {
+            severity: "warning".into(),
+            clause: "PDF".into(),
+            location: "图像".into(),
+            message: format!(
+                "{failed_jbig2} 个 JBIG2 图像解码失败，已在阅读副本中用空白占位；原文件保持不变。"
+            ),
+        });
+    }
+    let sanitized_tounicode = sanitize_identity_tounicode(&mut work, original);
+    if sanitized_tounicode > 0 {
+        issues.push(Issue {
+            severity: "info".into(),
+            clause: "PDF".into(),
+            location: "字体".into(),
+            message: format!(
+                "已规范化 {sanitized_tounicode} 个 Identity-H 字体的 ToUnicode 映射；文字提取使用修复后的副本。"
+            ),
+        });
+    }
     if replacements.is_empty()
         && gbk_replacements.is_empty()
+        && identity_replacements.is_empty()
         && raw_cff.is_empty()
         && repaired_images == 0
+        && repaired_jbig2 == 0
+        && failed_jbig2 == 0
+        && sanitized_tounicode == 0
     {
         return Ok((bytes.to_vec(), issues, limitations, false));
     }
-    let text_repaired = !gbk_replacements.is_empty();
+    let text_repaired = !gbk_replacements.is_empty() || sanitized_tounicode > 0;
     let used_codes = if gbk_replacements.is_empty() {
         None
     } else {
         collect_used_codes(original)
     };
-    if !replacements.is_empty() || !gbk_replacements.is_empty() {
+    if !replacements.is_empty() || !gbk_replacements.is_empty() || !identity_replacements.is_empty()
+    {
         let face =
             ttf_parser::Face::parse(crate::fonts::DEFAULT_CJK, 0).context("内置中文字体损坏")?;
         let font_file = work.add_object(Stream::new(
@@ -651,6 +1181,46 @@ pub fn prepare(original: &lopdf::Document, bytes: &[u8]) -> Result<PreparedPdf> 
                 work.objects.insert(id, Object::Dictionary(font));
             }
         }
+        if !identity_replacements.is_empty() {
+            // Identity-H CIDs are font-specific, so each replaced font gets its
+            // own CIDToGIDMap built from that font's ToUnicode CMap.
+            for (id, mut font, unicode) in identity_replacements {
+                let mut mapping = vec![0u8; 65536 * 2];
+                let mut widths: Vec<Object> = vec![];
+                for (code, ch) in &unicode {
+                    if *code > 0xFFFF {
+                        continue;
+                    }
+                    if let Some(glyph) = face.glyph_index(*ch) {
+                        let width = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em())
+                            as i64
+                            * 1000
+                            / face.units_per_em() as i64;
+                        if width != 1000 {
+                            widths.push(Object::Integer(*code as i64));
+                            widths.push(Object::Array(vec![Object::Integer(width)]));
+                        }
+                        mapping[*code as usize * 2..*code as usize * 2 + 2]
+                            .copy_from_slice(&glyph.0.to_be_bytes());
+                    }
+                }
+                let gid_map = work.add_object(Stream::new(Dictionary::new(), mapping));
+                let desc = work.add_object(dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "CIDFontType2",
+                    "BaseFont" => "NotoSansSC-Regular",
+                    "CIDSystemInfo" => dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+                    "FontDescriptor" => descriptor,
+                    "CIDToGIDMap" => gid_map,
+                    "DW" => 1000,
+                    "W" => Object::Array(widths),
+                });
+                font.set("BaseFont", "NotoSansSC-Regular");
+                font.set("Encoding", "Identity-H");
+                font.set("DescendantFonts", vec![Object::Reference(desc)]);
+                work.objects.insert(id, Object::Dictionary(font));
+            }
+        }
     }
     let mut result = vec![];
     work.save_to(&mut result)?;
@@ -692,6 +1262,124 @@ mod tests {
             stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
             b"CIDFontType0C"
         );
+    }
+
+    #[test]
+    fn parses_tounicode_bfchar_and_bfrange() {
+        let data = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfchar
+<0001> <4E00>
+<0002> <4E8C>
+endbfchar
+1 beginbfrange
+<0010> <0012> <0030>
+endbfrange
+1 beginbfrange
+<0020> <0021> [<4E09> <56DB>]
+endbfrange
+endcmap
+end
+end"#;
+        let map = parse_tounicode(data);
+        assert_eq!(map.get(&0x0001), Some(&'一'));
+        assert_eq!(map.get(&0x0002), Some(&'二'));
+        assert_eq!(map.get(&0x0010), Some(&'0'));
+        assert_eq!(map.get(&0x0011), Some(&'1'));
+        assert_eq!(map.get(&0x0012), Some(&'2'));
+        assert_eq!(map.get(&0x0020), Some(&'三'));
+        assert_eq!(map.get(&0x0021), Some(&'四'));
+    }
+
+    #[test]
+    fn replaces_unembedded_identity_h_font_from_tounicode() {
+        let mut doc = Document::with_version("1.4");
+        let content = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td <0001> Tj ET".to_vec(),
+        ));
+        let to_unicode = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfchar
+<0001> <4E00>
+endbfchar
+endcmap
+end
+end"#
+                .to_vec(),
+        ));
+        let fd = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "SimSun",
+            "Flags" => 4,
+        });
+        let desc = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "SimSun",
+            "FontDescriptor" => Object::Reference(fd),
+        });
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "SimSun",
+            "Encoding" => "Identity-H",
+            "ToUnicode" => Object::Reference(to_unicode),
+            "DescendantFonts" => vec![Object::Reference(desc)],
+        });
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(595),
+                Object::Integer(842),
+            ]),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font) },
+            },
+            "Contents" => Object::Reference(content),
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1i64,
+        });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        let (out, issues, _, _) = prepare(&doc, b"").unwrap();
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("Identity-H"))
+        );
+        let fixed = Document::load_mem(&out).unwrap();
+        let font = fixed.get_object(font).unwrap().as_dict().unwrap();
+        let descendant = font
+            .get(b"DescendantFonts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .first()
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let descendant = fixed.get_object(descendant).unwrap().as_dict().unwrap();
+        assert!(descendant.has(b"CIDToGIDMap"));
     }
 
     #[test]
