@@ -64,10 +64,6 @@ fn scan_objects(data: &[u8]) -> BTreeMap<u32, (u64, u16)> {
     objects
 }
 
-fn find_eof(data: &[u8]) -> Option<usize> {
-    data.windows(5).rposition(|window| window == b"%%EOF")
-}
-
 fn find_trailer_dict(data: &[u8]) -> Option<&[u8]> {
     let at = data.windows(7).rposition(|window| window == b"trailer")?;
     let start = at + data[at..].windows(2).position(|window| window == b"<<")?;
@@ -110,7 +106,7 @@ fn find_reference(dict: &[u8], key: &[u8]) -> Option<(u32, u16)> {
     while from + key.len() <= dict.len() {
         let offset = from + dict[from..].windows(key.len()).position(|w| w == key)?;
         let after = offset + key.len();
-        if offset > 0 && is_space(dict[offset - 1]) && after < dict.len() && is_space(dict[after]) {
+        if after < dict.len() && is_space(dict[after]) {
             let mut at = after;
             skip_space(dict, &mut at);
             let number = parse_number(dict, &mut at, 10)?;
@@ -137,14 +133,18 @@ pub fn rebuild_xref(bytes: &[u8]) -> Option<Vec<u8>> {
     if !bytes.starts_with(b"%PDF-") {
         return None;
     }
-    let eof = find_eof(bytes)?;
-    let base = &bytes[..eof + 5];
+    // Keep trailing bytes: some linearized writers put page objects after the
+    // last %%EOF, and CNKI appends producer XML after it. Appending a fresh
+    // xref at the physical end works for both; the last startxref wins.
+    let base = bytes;
     let trailer = find_trailer_dict(base)?;
     if find_reference(trailer, b"/Encrypt").is_some() {
         return None;
     }
-    let root = find_reference(trailer, b"/Root")?;
-    let info = find_reference(trailer, b"/Info");
+    // Linearized PDFs often keep /Root in the first-page trailer while the
+    // final overflow trailer only repeats /Size and /ID.
+    let root = find_reference(trailer, b"/Root").or_else(|| find_reference(base, b"/Root"))?;
+    let info = find_reference(trailer, b"/Info").or_else(|| find_reference(base, b"/Info"));
     let objects = scan_objects(base);
     let size = objects.keys().next_back().copied()?.checked_add(1)?;
     let xref_at = base.len() + 2;
@@ -178,6 +178,13 @@ pub fn rebuild_xref(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_reference_after_a_number_without_space() {
+        let dict = b"<< /Size 1198/Root 1136 0 R/Info 1134 0 R >>";
+        assert_eq!(find_reference(dict, b"/Root"), Some((1136, 0)));
+        assert_eq!(find_reference(dict, b"/Info"), Some((1134, 0)));
+    }
 
     #[test]
     fn rebuilds_xref_with_subsection_header_on_one_line() {

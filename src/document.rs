@@ -192,7 +192,7 @@ impl Document {
                 severity: "info".into(),
                 clause: "PDF".into(),
                 location: "文档".into(),
-                message: "PDF 交叉引用表不规范（如 CNKI ReaderEx 导出）；已按对象重建后打开，原文件保持不变。".into(),
+                message: "PDF 交叉引用表或尾部结构不规范（如 CNKI ReaderEx 导出、部分线性化 PDF）；已按对象重建后打开，原文件保持不变。".into(),
             });
         }
         Ok(Self {
