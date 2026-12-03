@@ -84,22 +84,26 @@ impl Document {
             "PDF 文件超过 128 MiB 限制"
         );
         let source_hash = hex::encode(sha2::Sha256::digest(&bytes));
-        let (parsed, base_bytes, rebuilt_xref) = match lopdf::Document::load_mem(&bytes) {
-            Ok(parsed) => (parsed, bytes, false),
+        let (parsed, repaired) = match lopdf::Document::load_mem(&bytes) {
+            Ok(parsed) => (parsed, None),
             Err(first_error) => {
                 let repaired = crate::pdf_repair::rebuild_xref(&bytes)
                     .ok_or_else(|| anyhow::anyhow!("PDF 文件损坏或格式不支持: {first_error}"))?;
                 let parsed = lopdf::Document::load_mem(&repaired)
                     .map_err(|e| anyhow::anyhow!("PDF 文件损坏或格式不支持: {e}"))?;
-                (parsed, repaired, true)
+                (parsed, Some(repaired))
             }
         };
-        ensure!(
-            !parsed.trailer.has(b"Encrypt"),
-            "暂不支持加密或密码保护的 PDF，请先保存为未加密文件"
-        );
+        let rebuilt_xref = repaired.is_some();
+        let encrypted = parsed.trailer.has(b"Encrypt");
+        // 空打开密码的加密 PDF（以及 lopdf 只能读出空壳的 PDF）仍可由
+        // Hayro 解密/渲染；此时退回只渲染模式，避免整份文档直接打不开。
+        if encrypted || parsed.get_pages().is_empty() {
+            return Self::pdf_renderer_only(bytes, source_hash, encrypted);
+        }
+        let base_bytes = repaired.as_deref().unwrap_or(&bytes);
         let (render_bytes, font_issues, pdf_limitations) =
-            crate::pdf_fonts::prepare(&parsed, &base_bytes)?;
+            crate::pdf_fonts::prepare(&parsed, base_bytes)?;
         let pdf = hayro::Pdf::new(Arc::new(render_bytes))
             .map_err(|e| anyhow::anyhow!("PDF 解析失败: {e:?}"))?;
         ensure!(
@@ -213,6 +217,95 @@ impl Document {
             source_hash,
         })
     }
+    /// Fallback for PDFs that lopdf cannot fully read (for example AES-256 PDFs
+    /// with an empty user password). Hayro can still decrypt and render them,
+    /// but text/outline extraction is unavailable in this mode.
+    fn pdf_renderer_only(bytes: Vec<u8>, source_hash: String, encrypted: bool) -> Result<Self> {
+        let version = if bytes.starts_with(b"%PDF-") && bytes.len() >= 8 {
+            String::from_utf8_lossy(&bytes[5..8]).trim().to_string()
+        } else {
+            String::new()
+        };
+        let pdf = hayro::Pdf::new(Arc::new(bytes)).map_err(|e| {
+            if encrypted {
+                anyhow::anyhow!("暂不支持需要密码的加密 PDF: {e:?}")
+            } else {
+                anyhow::anyhow!("PDF 解析失败: {e:?}")
+            }
+        })?;
+        ensure!(
+            !pdf.pages().is_empty() && pdf.pages().len() <= 2000,
+            "PDF 页面数量无效或超过 2000 页"
+        );
+        let mut pages = vec![];
+        for (i, p) in pdf.pages().iter().enumerate() {
+            let (w, h) = p.render_dimensions();
+            ensure!(
+                w.is_finite() && h.is_finite() && w > 0. && h > 0. && w <= 56000. && h <= 56000.,
+                "PDF 页面尺寸无效或过大"
+            );
+            pages.push(Page {
+                id: (i + 1).to_string(),
+                area: Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: w * 25.4 / 72.,
+                    h: h * 25.4 / 72.,
+                },
+                objects: vec![],
+                resources: Resources::default(),
+                text: String::new(),
+            });
+        }
+        let message = if encrypted {
+            "PDF 使用空打开密码的加密保护；已用渲染引擎直接打开。文字搜索、大纲、文档检查和文字导出不可用，原文件保持不变。"
+        } else {
+            "PDF 结构无法被完整解析；已用渲染引擎直接打开。文字搜索、大纲、文档检查和文字导出不可用，原文件保持不变。"
+        };
+        let issues = vec![
+            Issue {
+                severity: "info".into(),
+                clause: "PDF".into(),
+                location: "文档".into(),
+                message: "本地只读显示；不执行 JavaScript、外部动作或表单脚本，未验证数字签名。交互表单、PDF 附件及部分高级渲染特性暂不支持。".into(),
+            },
+            Issue {
+                severity: "warning".into(),
+                clause: "PDF".into(),
+                location: "文档".into(),
+                message: message.into(),
+            },
+        ];
+        Ok(Self {
+            model: OfdDocument {
+                metadata: Metadata {
+                    title: String::new(),
+                    author: String::new(),
+                    creator: String::new(),
+                    created: String::new(),
+                    modified: String::new(),
+                    doc_id: String::new(),
+                    doc_type: "PDF".into(),
+                    version,
+                },
+                pages,
+                outlines: vec![],
+                attachments: vec![],
+                issues,
+                document_count: 1,
+                signature_count: 0,
+                copy_allowed: true,
+                export_allowed: true,
+                print_allowed: true,
+            },
+            pdf: Some(pdf),
+            pdf_limitations: vec![],
+            origin: None,
+            work: None,
+            source_hash,
+        })
+    }
+
     pub fn edited(origin: Arc<Document>, work: crate::editing::Project) -> Result<Self> {
         work.validate(&origin)?;
         if work != crate::editing::Project::new(&origin, origin.source_hash.clone()) {
@@ -468,4 +561,27 @@ fn rotate(src: tiny_skia::Pixmap, angle: u32) -> Result<tiny_skia::Pixmap> {
         }
     }
     Ok(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_only_fallback_builds_pages_without_text() {
+        let doc = Document::pdf_renderer_only(
+            include_bytes!("../samples/demo.pdf").to_vec(),
+            "test".into(),
+            false,
+        )
+        .expect("renderer-only fallback");
+        assert!(!doc.pages.is_empty());
+        assert!(doc.pdf.is_some());
+        assert!(doc.pages.iter().all(|page| page.text.is_empty()));
+        assert!(
+            doc.issues
+                .iter()
+                .any(|issue| issue.message.contains("渲染引擎直接打开"))
+        );
+    }
 }
